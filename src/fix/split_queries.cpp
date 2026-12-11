@@ -25,10 +25,11 @@ using td::Addr;
 namespace fix {
 namespace {
 
-// The queries served, as return addresses of their calls (2.2.0.20261118): split_per_body's first gather over the
-// region (0x14013b010, 2.1.0 0x1401336b0) and its flood's per-shape query (0x140140880, 2.1.0 0x140138f20).
-constexpr uintptr_t kCollectReturn = 0x13b08a;
-constexpr uintptr_t kFloodReturn = 0x140a6e;
+// The queries served, as return addresses of their calls (2.3.0): split_per_body's first gather over the region
+// (0x140143870; 2.2.0.20261118 0x14013b010, 2.1.0 0x1401336b0) and its flood's per-shape query (0x1401490f0;
+// 2.2.0.20261118 0x140140880, 2.1.0 0x140138f20).
+constexpr uintptr_t kCollectReturn = 0x1438ea;
+constexpr uintptr_t kFloodReturn = 0x1492de;
 
 // SceneQueryShapes(scene, body, out list, &min, &max, filter): the body's shapes whose leaf box overlaps [min, max]
 // in the two trees of its kind and that the filter passes, appended to the list.

@@ -1,5 +1,5 @@
-// Engine object accessors for Teardown 2.2.0 (offsets: research/docs/re-notes.md; the ones used here are the same
-// as in 2.1.0, checked with tools/port_addresses.py and research/re/port/game_paths.tsv).
+// Engine object accessors for Teardown 2.3.0 (offsets: research/docs/re-notes.md; checked against each game build
+// with research/scripts/port_inspect.py paths/disp; all are as in 2.1.0 but the player's fields from +0x70c on).
 #pragma once
 #include <cstdint>
 
@@ -62,7 +62,12 @@ inline bool CameraTransform(Transform& t) {
 
 // The local player: Game+0xb8 count, +0xc0 array, +0x168 local index. Fields: +0x570 transform (feet: pos, rot),
 // +0x5fc velocity, +0x614 a second velocity, +0x640 eye transform (server), +0x678 eye transform (client copy),
-// +0x6fc god mode, +0x700 pitch, +0x704 yaw, +0x708 "teleported", +0x7c8 health.
+// +0x6fc god mode, +0x700 pitch, +0x704 yaw. Teardown 2.3.0 put a networked copy of the view at +0x708 (16-bit
+// change counters, pitch, yaw, rotation; up to 2.2.0 +0x708 was a "teleported" byte), so every field from the view
+// rotation (+0x730, was +0x70c) on moved by 0x24 or 0x28:
+constexpr uintptr_t kPlayerHeld = 0x7b0;         // the body the player holds (2.2.0: +0x788)
+constexpr uintptr_t kPlayerGrabAnchor = 0x7e0;   // the grab's anchor (2.2.0: +0x7b8)
+constexpr uintptr_t kPlayerHealth = 0x7f0;       // float (2.2.0: +0x7c8)
 inline uint8_t* LocalPlayer() {
     uint8_t* g = GameObj();
     if (!g) return nullptr;

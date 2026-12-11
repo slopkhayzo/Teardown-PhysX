@@ -65,7 +65,7 @@ struct FrameRec {
     float eyePos[3];     // player+0x640
     float feetPos[3];    // player+0x570
     float vel[3];        // player+0x5fc
-    float health;        // player+0x7c8
+    float health;        // player+0x7f0 (td::kPlayerHealth; +0x7c8 up to 2.2.0)
 };
 struct EventRec {
     uint32_t msg;
@@ -248,7 +248,7 @@ void FillState(FrameRec& r) {
         std::memcpy(r.eyePos, &td::At<float>(p, 0x640), sizeof(r.eyePos));
         std::memcpy(r.feetPos, &td::At<float>(p, 0x570), sizeof(r.feetPos));
         std::memcpy(r.vel, &td::At<float>(p, 0x5fc), sizeof(r.vel));
-        r.health = td::At<float>(p, 0x7c8);
+        r.health = td::At<float>(p, td::kPlayerHealth);
         r.flags |= kFramePlayer;
     }
 }
@@ -402,7 +402,7 @@ void PinPlayer(int frame) {
         }
     }
     if (exact)
-        td::At<float>(p, 0x7c8) = rec.health;
+        td::At<float>(p, td::kPlayerHealth) = rec.health;
     else
         td::At<uint8_t>(p, 0x6fc) = 1;
     // The render camera too: scripts aim with GetCameraTransform() (the Gluon's raycasts do), which includes
@@ -444,7 +444,7 @@ void BeginFrame(int n) {
                 std::memcpy(g_cur.rec.eyePos, &td::At<float>(p, 0x640), sizeof(g_cur.rec.eyePos));
                 std::memcpy(g_cur.rec.feetPos, &td::At<float>(p, 0x570), sizeof(g_cur.rec.feetPos));
                 std::memcpy(g_cur.rec.vel, &td::At<float>(p, 0x5fc), sizeof(g_cur.rec.vel));
-                g_cur.rec.health = td::At<float>(p, 0x7c8);
+                g_cur.rec.health = td::At<float>(p, td::kPlayerHealth);
             }
         }
     }

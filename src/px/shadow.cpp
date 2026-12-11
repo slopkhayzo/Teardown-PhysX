@@ -2415,7 +2415,7 @@ void ScanOffload() {
         zones.push_back(zn);
     };
     uint8_t* held = nullptr;
-    if (uint8_t* p = td::LocalPlayer()) held = td::At<uint8_t*>(p, 0x788);
+    if (uint8_t* p = td::LocalPlayer()) held = td::At<uint8_t*>(p, td::kPlayerHeld);
     if (held && td::EntityType(held) != 1) held = nullptr;
     // margins grow with speed up to 2 m (a held piece swung around can move hundreds of m/s for a tick)
     auto margin = [](float base, float ticks, float speed) { return std::min(2.0f, base + ticks * kDt * speed); };
@@ -4622,15 +4622,15 @@ void OnShapeDtor(uint8_t* self) {
     }
 }
 
-// NarrowWake's calls from contact processing, as return addresses (Teardown 2.2.0): add-contact 0x1400b47c0 and the
-// manifold loops in 0x1400bc520 / 0x1400bd678 (2.1.0: 0x1400acb40, 0x1400b4850, 0x1400b59a8). The other callers
+// NarrowWake's calls from contact processing, as return addresses (Teardown 2.3.0): add-contact 0x1400b5170 and the
+// manifold loops in 0x1400bced0 / 0x1400be028 (2.1.0: 0x1400acb40, 0x1400b4850, 0x1400b59a8). The other callers
 // (vehicles, joints, wheels, script constraints) want to constrain the body.
-constexpr uint32_t kContactWakeReturns[] = {0xb424e, 0xb4265, 0xbc0b3, 0xbc0de, 0xbd103, 0xbd12d};
-// The player's constraints (0x1400c4aa0; 2.1.0: 0x1400bcd50) call it for the body the player stands on
-// (player+0x8d8, from up to 16 queries under the feet: static ground first, else the heaviest), then wake that body
-// themselves (0x140031cc0) and add one constraint between the player and it. Their other NarrowWake call (return
-// 0xc7165; 2.1.0: 0xbf385) is left to take the body: there the player pushes it.
-constexpr uint32_t kPlayerGroundWakeReturn = 0xc5624;
+constexpr uint32_t kContactWakeReturns[] = {0xb51de, 0xb51f5, 0xbd063, 0xbd08e, 0xbe093, 0xbe0bd};
+// The player's constraints (0x1400c5b80; 2.1.0: 0x1400bcd50) call it for the body the player stands on
+// (player+0x900, 2.2.0: +0x8d8; from up to 16 queries under the feet: static ground first, else the heaviest), then
+// wake that body themselves (0x140031ee0) and add one constraint between the player and it. Their other NarrowWake
+// call (return 0xc8245; 2.1.0: 0xbf385) is left to take the body: there the player pushes it.
+constexpr uint32_t kPlayerGroundWakeReturn = 0xc6dec;
 
 // A contact with an owned body needs a solver slot (the solver maps every contact's body index through a table;
 // -1 reads outside it). Give the body a static one, as Physics::update does for static bodies each step: zero
@@ -4682,15 +4682,15 @@ void __fastcall HkNarrowWake(uint8_t* physics, uint8_t* body) {
 }
 
 // The player's constraints (0x1400bcd50(player, solver), from Physics::update after the narrowphase): the grab is
-// six constraints between the held body (player+0x788) and the grab anchor (player+0x7b8), made with the held
+// six constraints between the held body (player+0x7b0) and the grab anchor (player+0x7e0), made with the held
 // body's solver index as it is, without the wake other constraint makers go through. A piece grabbed while PhysX
 // owns it (asleep natively, index -1) gets that wake here, so the game simulates it this step and the offload
 // hands it back after; the classification normally does it before the step, but not on a CatchUp tick.
 using PlayerConstraintsFn = void(__fastcall*)(uint8_t* player, uint8_t* solver);
 PlayerConstraintsFn oPlayerConstraints = nullptr;
 void __fastcall HkPlayerConstraints(uint8_t* player, uint8_t* solver) {
-    uint8_t* held = player ? td::At<uint8_t*>(player, 0x788) : nullptr;
-    if (held && td::At<uint8_t*>(player, 0x7b8)) {
+    uint8_t* held = player ? td::At<uint8_t*>(player, td::kPlayerHeld) : nullptr;
+    if (held && td::At<uint8_t*>(player, td::kPlayerGrabAnchor)) {
         const int slot = td::At<int>(held, 0x13c);
         if (slot < 0 || slot >= td::At<int>(solver, 0x48)) {
             td::Fn<NarrowWakeFn>(Addr::NarrowWake)(solver - 0x180c0, held);  // through HkNarrowWake

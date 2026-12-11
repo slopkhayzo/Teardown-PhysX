@@ -123,13 +123,24 @@ extern "C" __declspec(dllexport) void InitializeASI() {
     logx::Open(logPath.c_str());
     LOG("TeardownPhysX %s for Teardown %s, ini %s", TDPX_VERSION, td::kBuildVersion, g_config.iniPath.c_str());
     LOG("run dir %s", g_runDir.c_str());
-    crash::Install(g_runDir, g_config.hangKillSeconds);
     {
         auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(td::Base());
         auto nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(td::Base() + dos->e_lfanew);
         LOG("loaded %.3f s after process start; exe header: timestamp %08x, image size %x (table: %08x, %x)",
             ProcessUptimeSeconds(), nt->FileHeader.TimeDateStamp, nt->OptionalHeader.SizeOfImage, td::kBuildStamp,
             td::kBuildImageSize);
+    }
+    // Another build of the game (an update, an older copy): the plugin stays out of the way, no hooks and no exception
+    // handler (it would report the game's own faults), only this log. A test run's sandbox still gets its LocalAppData
+    // redirect, which doesn't depend on the game's code.
+    const bool sameBuild = td::BuildMatches();
+    if (!sameBuild) {
+        LOG("this teardown.exe is not the build this version of the plugin is made for (Teardown %s, Steam): the "
+            "plugin stays off and the game runs unmodified", td::kBuildVersion);
+        logx::Flush();
+        if (g_config.appDataRoot.empty()) return;
+    } else {
+        crash::Install(g_runDir, g_config.hangKillSeconds);
     }
     if (MH_Initialize() != MH_OK) {
         LOG("MinHook init failed");
@@ -151,6 +162,7 @@ extern "C" __declspec(dllexport) void InitializeASI() {
         }
         CheckSandboxInTime();
     }
+    if (!sameBuild) return;
     serialjobs::InstallEarly();
     fix::InstallOverrides();  // before the game lists and loads mods
     HANDLE th = CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr);

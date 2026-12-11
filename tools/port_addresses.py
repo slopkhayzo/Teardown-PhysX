@@ -15,7 +15,7 @@ RIP references of identical chunks (votes). Sites inside functions (patch sites,
 chunk; in a changed chunk they are aligned instruction by instruction and reported with their context.
 
 The targets are gen_addresses.py's ENTRIES plus SITES below (the constants in src/fix and src/px); both hold the
-current build's addresses (2.2.0). After a port: update ENTRIES and run gen_addresses.py, update the constants in
+current build's addresses (2.3.0). After a port: update ENTRIES and run gen_addresses.py, update the constants in
 src/fix and src/px (patch-site byte checks contain rel32 fields: compare them by hand), update SITES, and check
 the changed functions the plugin depends on with research/scripts/port_inspect.py (diff, paths: struct offsets).
 Leaf functions without .pdata are found through what identical callers call; JobRun-style rewrites need a look.
@@ -31,30 +31,30 @@ REPO = os.path.normpath(os.path.join(HERE, '..'))
 sys.path.insert(0, HERE)
 from gen_addresses import ENTRIES  # noqa: E402
 
-# Addresses inside functions that the C++ code holds as constants (2.2.0): (name, rva, where it is used)
+# Addresses inside functions that the C++ code holds as constants (2.3.0): (name, rva, where it is used)
 SITES = [
-    ('KeepDebris.kSite', 0x0f84f2, 'src/fix/keep_debris.cpp'),
-    ('KeepDebris.kLimit', 0x0f850c, 'src/fix/keep_debris.cpp'),
-    ('SplitJobs.kSite', 0x142586, 'src/fix/split_jobs.cpp'),
-    ('SplitJobs.kMinBodies', 0x142597, 'src/fix/split_jobs.cpp'),
-    ('StaticBodyUpdate.kSplitFinish', 0x1425b8, 'src/fix/static_body_update.cpp'),
-    ('StaticBodyUpdate.kSplitTwin', 0x142c29, 'src/fix/static_body_update.cpp'),
-    ('VisibleEarlyOut.kSite', 0x4eb154, 'src/fix/visible_early_out.cpp'),
-    ('VisibleEarlyOut.kPatch', 0x4eb15d, 'src/fix/visible_early_out.cpp'),
-    ('VisibleEarlyOut.kNext', 0x4eb162, 'src/fix/visible_early_out.cpp'),
-    ('VisibleEarlyOut.kExit', 0x4eb171, 'src/fix/visible_early_out.cpp'),
-    ('ContactWake.ret0', 0x0b424e, 'src/px/shadow.cpp kContactWakeReturns'),
-    ('ContactWake.ret1', 0x0b4265, 'src/px/shadow.cpp kContactWakeReturns'),
-    ('ContactWake.ret2', 0x0bc0b3, 'src/px/shadow.cpp kContactWakeReturns'),
-    ('ContactWake.ret3', 0x0bc0de, 'src/px/shadow.cpp kContactWakeReturns'),
-    ('ContactWake.ret4', 0x0bd103, 'src/px/shadow.cpp kContactWakeReturns'),
-    ('ContactWake.ret5', 0x0bd12d, 'src/px/shadow.cpp kContactWakeReturns'),
-    ('PlayerGroundWakeReturn', 0x0c5624, 'src/px/shadow.cpp kPlayerGroundWakeReturn'),
-    ('SplitQueries.kCollectReturn', 0x13b08a, 'src/fix/split_queries.cpp'),
-    ('SplitQueries.kFloodReturn', 0x140a6e, 'src/fix/split_queries.cpp'),
-    ('DestructionBudget.kImpactReturn', 0x0bacc3, 'src/fix/destruction_budget.cpp'),
-    ('DestructionBudget.kWrapperReturn', 0x13fc43, 'src/fix/destruction_budget.cpp'),
-    ('DestructionBudget.kExplosionReturn', 0x1a330c, 'src/fix/destruction_budget.cpp'),
+    ('KeepDebris.kSite', 0x0fa1d2, 'src/fix/keep_debris.cpp'),
+    ('KeepDebris.kLimit', 0x0fa1ec, 'src/fix/keep_debris.cpp'),
+    ('SplitJobs.kSite', 0x14adf9, 'src/fix/split_jobs.cpp'),
+    ('SplitJobs.kMinBodies', 0x14ae0a, 'src/fix/split_jobs.cpp'),
+    ('StaticBodyUpdate.kSplitFinish', 0x14ae28, 'src/fix/static_body_update.cpp'),
+    ('StaticBodyUpdate.kSplitTwin', 0x14b499, 'src/fix/static_body_update.cpp'),
+    ('VisibleEarlyOut.kSite', 0x4f5496, 'src/fix/visible_early_out.cpp'),
+    ('VisibleEarlyOut.kPatch', 0x4f549f, 'src/fix/visible_early_out.cpp'),
+    ('VisibleEarlyOut.kNext', 0x4f54a4, 'src/fix/visible_early_out.cpp'),
+    ('VisibleEarlyOut.kExit', 0x4f54b3, 'src/fix/visible_early_out.cpp'),
+    ('ContactWake.ret0', 0x0b51de, 'src/px/shadow.cpp kContactWakeReturns'),
+    ('ContactWake.ret1', 0x0b51f5, 'src/px/shadow.cpp kContactWakeReturns'),
+    ('ContactWake.ret2', 0x0bd063, 'src/px/shadow.cpp kContactWakeReturns'),
+    ('ContactWake.ret3', 0x0bd08e, 'src/px/shadow.cpp kContactWakeReturns'),
+    ('ContactWake.ret4', 0x0be093, 'src/px/shadow.cpp kContactWakeReturns'),
+    ('ContactWake.ret5', 0x0be0bd, 'src/px/shadow.cpp kContactWakeReturns'),
+    ('PlayerGroundWakeReturn', 0x0c6dec, 'src/px/shadow.cpp kPlayerGroundWakeReturn'),
+    ('SplitQueries.kCollectReturn', 0x1438ea, 'src/fix/split_queries.cpp'),
+    ('SplitQueries.kFloodReturn', 0x1492de, 'src/fix/split_queries.cpp'),
+    ('DestructionBudget.kImpactReturn', 0x0bbc73, 'src/fix/destruction_budget.cpp'),
+    ('DestructionBudget.kWrapperReturn', 0x1484b3, 'src/fix/destruction_budget.cpp'),
+    ('DestructionBudget.kExplosionReturn', 0x1ac3dc, 'src/fix/destruction_budget.cpp'),
 ]
 
 md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
@@ -136,7 +136,7 @@ def analyze(im, cache):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--old', default=os.path.join(REPO, 'research', 're', 'bin', 'teardown_2_2_0_unpacked.exe'))
+    ap.add_argument('--old', default=os.path.join(REPO, 'research', 're', 'bin', 'teardown_2_3_0_20261208_unpacked.exe'))
     ap.add_argument('--new', required=True)
     ap.add_argument('--json', default='')
     ap.add_argument('--cache', default=os.path.join(REPO, 'research', 're', 'port'))

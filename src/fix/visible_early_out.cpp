@@ -11,19 +11,19 @@
 namespace fix {
 namespace {
 
-// The ray loop's tail in 0x1404eaba0 (2.2.0.20261118; 0x1404ec720 in 2.2.0, 0x1404de770 in 2.1.0), from the raycast
-// call to the first instruction after the loop:
-//   4eb154 call 0x1400f1030 ; 4eb159 test al,al ; 4eb15b jne 4eb162 ; 4eb15d minss xmm10,xmm9 (visible: nearest)
-//   4eb162 inc edi ; add rbx,0xc ; cmp edi,[rbp-0x10] ; jl loop ; 4eb171 mov rbx,[rbp-0x40] (after the loop)
+// The ray loop's tail in 0x1404f4ee0 (2.3.0; 0x1404eaba0 in 2.2.0.20261118, 0x1404ec720 in 2.2.0, 0x1404de770 in
+// 2.1.0), from the raycast call to the first instruction after the loop:
+//   4f5496 call 0x1400f2a70 ; 4f549b test al,al ; 4f549d jne 4f54a4 ; 4f549f minss xmm10,xmm9 (visible: nearest)
+//   4f54a4 inc edi ; add rbx,0xc ; cmp edi,[rbp-0x10] ; jl loop ; 4f54b3 mov rbx,[rbp-0x40] (after the loop)
 // The prologue is unchanged since 2.1.0: rbp = entry rsp - 0x1d8, so outDist (5th argument) is [rbp+0x200] (the
 // 2026-11-18 build moved locals inside the frame, not the argument slots; the loop tail and exit are identical).
-constexpr uint32_t kSite = 0x4eb154;
-constexpr uint8_t kExpect[] = {0xe8, 0xd7, 0x5e, 0xc0, 0xff, 0x84, 0xc0, 0x75, 0x05, 0xf3, 0x45, 0x0f, 0x5d,
+constexpr uint32_t kSite = 0x4f5496;
+constexpr uint8_t kExpect[] = {0xe8, 0xd5, 0xd5, 0xbf, 0xff, 0x84, 0xc0, 0x75, 0x05, 0xf3, 0x45, 0x0f, 0x5d,
                                0xd1, 0xff, 0xc7, 0x48, 0x83, 0xc3, 0x0c, 0x3b, 0x7d, 0xf0, 0x0f, 0x8c, 0xd3,
                                0xfe, 0xff, 0xff, 0x48, 0x8b, 0x5d, 0xc0};
-constexpr uint32_t kPatch = 0x4eb15d;  // minss xmm10, xmm9 (5 bytes): becomes jmp stub
-constexpr uint32_t kNext = 0x4eb162;   // the loop's increment
-constexpr uint32_t kExit = 0x4eb171;   // after the loop
+constexpr uint32_t kPatch = 0x4f549f;  // minss xmm10, xmm9 (5 bytes): becomes jmp stub
+constexpr uint32_t kNext = 0x4f54a4;   // the loop's increment
+constexpr uint32_t kExit = 0x4f54b3;   // after the loop
 
 // Executable memory within +-2 GB of `target`, for a rel32 jump from there.
 void* AllocNear(uintptr_t target, size_t size) {

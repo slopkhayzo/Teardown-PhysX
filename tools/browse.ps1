@@ -103,6 +103,10 @@ if ($Player) {
     }
     $sections['Sandbox'] = [ordered]@{ AppDataRoot = $live }
     $sections['Session'] = [ordered]@{ Mode = 'browse' }
+    # -Set 'Trace.Enabled=1' then records into the session folder (not the game folder)
+    if (-not $sections.Contains('Trace')) { $sections['Trace'] = [ordered]@{} }
+    $sections['Trace']['RunDir'] = $Out
+    $sections['Trace']['Label'] = 'browse'
 } else {
     $sections = [ordered]@{
         # no trace: an hour of it is gigabytes (plugin.log gets the frame rate every 10 s instead)

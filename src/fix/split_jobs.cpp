@@ -12,13 +12,14 @@
 namespace fix {
 namespace {
 
-// In split/finish 0x140141b60 (2.2.0.20261118; 0x140142470 in 2.2.0, 0x14013a200 in 2.1.0):
-//   142581 call (voxels of the new bodies) ; 142586 cmp rax,0x4000 ; 14258c jae jobs
-//   14258e movsxd rax,[rbp+0x3b0] (new bodies) ; 142595 cmp eax,0x10 ; 142598 jge jobs
-constexpr uint32_t kSite = 0x142586;
-constexpr uint8_t kExpect[] = {0x48, 0x3d, 0x00, 0x40, 0x00, 0x00, 0x73, 0x44, 0x48, 0x63, 0x85,
-                               0xb0, 0x03, 0x00, 0x00, 0x83, 0xf8, 0x10, 0x7d, 0x38};
-constexpr uint32_t kMinBodies = 0x142597;  // the 0x10 of cmp eax,0x10
+// In split/finish 0x14014a3d0 (2.3.0; 0x140141b60 in 2.2.0.20261118, 0x140142470 in 2.2.0, 0x14013a200 in 2.1.0):
+//   14adf4 call (voxels of the new bodies) ; 14adf9 cmp rax,0x4000 ; 14adff jae jobs
+//   14ae01 movsxd rax,[rbp+0x3b0] (new bodies) ; 14ae08 cmp eax,0x10 ; 14ae0b jge jobs
+// (the two short jumps are 3 bytes shorter than in 2.2.0.20261118: an alignment nop before the loop they skip shrank)
+constexpr uint32_t kSite = 0x14adf9;
+constexpr uint8_t kExpect[] = {0x48, 0x3d, 0x00, 0x40, 0x00, 0x00, 0x73, 0x41, 0x48, 0x63, 0x85,
+                               0xb0, 0x03, 0x00, 0x00, 0x83, 0xf8, 0x10, 0x7d, 0x35};
+constexpr uint32_t kMinBodies = 0x14ae0a;  // the 0x10 of cmp eax,0x10
 
 }  // namespace
 

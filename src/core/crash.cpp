@@ -52,6 +52,11 @@ void Describe(uint64_t addr, char* out, size_t n) {
 }
 
 void LogStack(CONTEXT ctx, const char* what) {
+    if (!ctx.Rip && ctx.Rsp) {  // a call to address 0: whoever made it is the return address on top of the stack
+        LOG("  %s #-- 0 (a call through a null pointer; the caller follows)", what);
+        ctx.Rip = *reinterpret_cast<DWORD64*>(ctx.Rsp);
+        ctx.Rsp += 8;
+    }
     for (int i = 0; i < 32 && ctx.Rip; ++i) {
         char where[300];
         Describe(ctx.Rip, where, sizeof(where));
@@ -89,7 +94,10 @@ LONG CALLBACK OnException(EXCEPTION_POINTERS* ep) {
     char where[300];
     Describe(uint64_t(ep->ExceptionRecord->ExceptionAddress), where, sizeof(where));
     const ULONG_PTR* info = ep->ExceptionRecord->ExceptionInformation;
-    LOG("CRASH: exception %08lx at %s, thread %lu%s%s %p", code, where, GetCurrentThreadId(),
+    // A fault outside the plugin may still be handled by the code that made it (first chance): not a crash yet.
+    const bool ours = InPlugin(uint64_t(ep->ExceptionRecord->ExceptionAddress));
+    LOG("%s: exception %08lx at %s, thread %lu%s%s %p", ours ? "CRASH" : "fault outside the plugin (the game may still handle it)",
+        code, where, GetCurrentThreadId(),
         code == EXCEPTION_ACCESS_VIOLATION ? ", " : "",
         code == EXCEPTION_ACCESS_VIOLATION ? (info[0] == 0 ? "reading" : info[0] == 1 ? "writing" : "executing") : "",
         code == EXCEPTION_ACCESS_VIOLATION ? reinterpret_cast<void*>(info[1]) : nullptr);
@@ -108,7 +116,7 @@ LONG CALLBACK OnException(EXCEPTION_POINTERS* ep) {
             logx::Flush();
         }
     }
-    if (InPlugin(uint64_t(ep->ExceptionRecord->ExceptionAddress))) {
+    if (ours) {
         LOG("CRASH: in the plugin: ending the game");
         logx::Flush();
         TerminateProcess(GetCurrentProcess(), code);

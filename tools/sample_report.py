@@ -18,7 +18,10 @@ import argparse, bisect, collections, json, os, re, struct, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.normpath(os.path.join(HERE, '..'))
-LUA_REGISTER = 0x4a9050  # 0x1404a9050(kind, "Name", impl, ...)
+# The Lua API registration function, (kind, "Name", impl, ...), per decrypted exe (by file name)
+LUA_REGISTER = {'teardown_unpacked.exe': 0x4a9050,                    # 2.1.0
+                'teardown_2_2_0_20261118_unpacked.exe': 0x4b5290,    # 2.2.0.20261118 (MakeHole's at 0x4baf74)
+                'teardown_2_3_0_20261208_unpacked.exe': 0x4bf540}    # 2.3.0
 
 
 def exe_symbols(path):
@@ -48,13 +51,14 @@ def exe_symbols(path):
                 names[rva] = name
     except Exception:
         pass
+    register = LUA_REGISTER.get(os.path.basename(path).lower(), -1)
     text = [s for s in pe.sections if s.Name.rstrip(b'\0') == b'.text'][0]
     tlo = text.VirtualAddress
     data = img[tlo:tlo + text.Misc_VirtualSize]
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
     for m in re.finditer(rb'\xe8', data):
         i = m.start()
-        if i + 5 > len(data) or tlo + i + 5 + struct.unpack_from('<i', data, i + 1)[0] != LUA_REGISTER:
+        if i + 5 > len(data) or tlo + i + 5 + struct.unpack_from('<i', data, i + 1)[0] != register:
             continue
         call = tlo + i
         name = impl = None
@@ -108,7 +112,10 @@ def main():
     ap.add_argument('--to', dest='t1', type=float, default=None)
     ap.add_argument('--top', type=int, default=30)
     ap.add_argument('--tree', default=None)
-    ap.add_argument('--exe', default=os.path.join(REPO, 'research', 're', 'bin', 'teardown_unpacked.exe'))
+    sys.path.insert(0, HERE)
+    from gen_addresses import GAME_VERSION  # the game build the plugin's addresses are for
+    ap.add_argument('--exe', default=os.path.join(REPO, 'research', 're', 'bin',
+                                                  f"teardown_{GAME_VERSION.replace('.', '_')}_unpacked.exe"))
     ap.add_argument('--threads', choices=['main', 'physx'], default='main')
     ap.add_argument('--busy', action='store_true', help='with --threads physx: only samples caught working')
     a = ap.parse_args()

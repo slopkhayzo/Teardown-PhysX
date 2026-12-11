@@ -26,13 +26,13 @@ using td::Addr;
 namespace fix {
 namespace {
 
-// The callers of MakeHoleCore in 2.2.0.20261118, as return addresses: Physics::update's impact damage (after the
-// solve, once per body hit in the tick, with the engine's no-push descriptor and sound; nothing after the call reads
-// what it did), the MakeHole wrapper (Lua MakeHole, projectiles, vehicles: it passes its body argument through) and
-// explosions (0x1401a1c40: an impulse on its stack).
-constexpr uintptr_t kImpactReturn = 0xbacc3;
-constexpr uintptr_t kWrapperReturn = 0x13fc43;
-constexpr uintptr_t kExplosionReturn = 0x1a330c;
+// The callers of MakeHoleCore in 2.3.0, as return addresses: Physics::update's impact damage (after the solve, once
+// per body hit in the tick, with the engine's no-push descriptor and sound; nothing after the call reads what it
+// did), the MakeHole wrapper (Lua MakeHole, projectiles, vehicles: it passes its body argument through) and
+// explosions (0x1401aacd0: an impulse on its stack).
+constexpr uintptr_t kImpactReturn = 0xbbc73;
+constexpr uintptr_t kWrapperReturn = 0x1484b3;
+constexpr uintptr_t kExplosionReturn = 0x1ac3dc;
 
 #pragma pack(push, 1)
 struct Sphere {
