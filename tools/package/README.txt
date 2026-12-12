@@ -70,6 +70,11 @@ Good to know
 ------------
 - A pile with thousands of pieces moving at once still costs frame rate (while you cut a building apart, for
   instance). Once it settles, it sleeps.
+- On graphics cards with less than 16 GB, PhysX runs on the CPU and leaves the card and its memory to the game. It
+  uses the GPU only while 3,000 or more pieces move at once and the CPU can't keep up; loose debris stands still for
+  a moment (up to a second or two in a big level that is cut to pieces) whenever it changes over. With 16 GB or
+  more, PhysX runs on the GPU from the start. [PhysX] CpuFirstBelowGB moves that line: 0 is no card, 99 every card.
+  Gpu=0 keeps PhysX on the CPU altogether.
 - When a big pile wakes up (you walk onto it) or falls asleep, the game can stutter once.
 - The debris tool ([Tool] Enabled=1) cuts whatever you aim at into pieces while you hold the middle mouse button:
   a quick way to make piles. It is off by default. Its cuts share the destruction budget above, so a big cut takes

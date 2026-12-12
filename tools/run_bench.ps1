@@ -14,7 +14,10 @@
 #          PhysXGpu_64.dll (PhysX then runs on the CPU, as without an NVIDIA GPU).
 # -Smoke: no benchmark; start the game, let it sit in the main menu for SmokeSeconds, then kill it.
 # -GpuLog: sample the GPU (nvidia-smi, no admin rights needed) every 100 ms into <run>\gpu.csv; seconds are
-#          counted from the game's start (<run>\gpu_t0.txt), like the trace report's timeline.
+#          counted from the game's start (<run>\gpu_t0.txt), like the trace report's timeline. The last column is the
+#          card's memory in use, every program's (MiB).
+# -Options 'renderscale=200;vsync=0': change these values of the sandbox's copy of options.xml (graphics settings for
+#          this run only; the names are the file's tags).
 # The game's LocalAppData is redirected to <run>\appdata (filled with copies of your options.xml and
 # savegame.xml), so runs never write to your real profile. As a second safety layer the real profile is hashed
 # (and copied to <run>\real-profile-before) before the run and checked afterwards; any change fails the run
@@ -40,6 +43,7 @@ param(
     [switch]$GpuLog,
     # benchmarks: mods to enable in the sandbox's mod list, 'id;id' (e.g. 'local-zenitka-copy'); replays keep theirs
     [string]$Mods = '',
+    [string]$Options = '',
     [string]$Asi = '',
     [switch]$Player,
     [switch]$NoGpuDll,
@@ -95,6 +99,18 @@ if ($Replay) {
         (@('<modlist version="2.1.0">', "`t<name>Default</name>", "`t<mods>") + $ids + @("`t</mods>", '</modlist>')) |
             Set-Content -Encoding ASCII (Join-Path $ml '1.xml')
     }
+}
+
+if ($Options) {
+    $optFile = Join-Path $dst 'options.xml'
+    $xml = [IO.File]::ReadAllText($optFile)
+    foreach ($kv in ($Options -split ';' | Where-Object { $_ -match '=' })) {
+        $k, $v = $kv -split '=', 2
+        $pattern = '(<' + [regex]::Escape($k.Trim()) + ' value=")[^"]*(")'
+        if ([regex]::Matches($xml, $pattern).Count -ne 1) { throw "options.xml: no single <$($k.Trim())> to set" }
+        $xml = [regex]::Replace($xml, $pattern, ('${1}' + $v.Trim() + '${2}'))
+    }
+    [IO.File]::WriteAllText($optFile, $xml)
 }
 
 $mode = if ($Replay) { 'replay' } elseif ($Smoke) { 'none' } else { 'bench' }
@@ -156,7 +172,7 @@ try {
     $env:SteamGameId = '1167630'
     if ($GpuLog) {
         $gpu = Start-Process -FilePath 'nvidia-smi.exe' -WindowStyle Hidden -PassThru -ArgumentList @(
-            '--query-gpu=timestamp,utilization.gpu,clocks.gr,power.draw', '--format=csv,nounits', '-lms', '100',
+            '--query-gpu=timestamp,utilization.gpu,clocks.gr,power.draw,memory.used', '--format=csv,nounits', '-lms', '100',
             '-f', (Join-Path $run 'gpu.csv'))
     }
     $t0 = Get-Date

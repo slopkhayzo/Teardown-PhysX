@@ -432,6 +432,13 @@ double g_lastKickMs = 0.0;   // simulate() call itself (async)
 // the game changes on owned bodies is collected) and the next step covers it too.
 bool g_skipTick = false;           // this tick passes without PhysX
 uint32_t g_pendingTicks = 0;       // native steps since the last simulate(), skipped ones included
+// The step running is the first in its scene (PhysX just moved between the CPU and the GPU): every pair is new to it,
+// so it takes long, and ticks pass without PhysX until it is done, however many.
+bool g_firstStep = false;
+// Whether PhysX may move between the CPU and the GPU in this level (ChooseBackend): not at all; only off the GPU, once,
+// when the game runs out of video memory; or as it suits (smaller cards: [PhysX] CpuFirstBelowGB)
+enum Moves { kStay, kLeaveWhenFull, kChoose };
+Moves g_moves = kStay;
 uint32_t g_stepSpan = 1;           // ticks the step about to start covers
 std::vector<uint8_t*> g_pendBodies;     // owned bodies with changes waiting for PhysX (BodyEntry::pending)
 std::vector<uint8_t*> g_pendKinematic;  // handed back while PhysX stepped: their actors become proxies after it
@@ -800,7 +807,8 @@ PxConvexMesh* CookHull(const px::VoxBox* b, size_t n, float size, double& bloat)
               PxConvexFlag::eFAST_INERTIA_COMPUTATION | PxConvexFlag::eSHIFT_VERTICES;
     d.vertexLimit = PxU16(std::clamp(g_config.pxHullVertices, 8, 255));
     PxCookingParams params(px::Physics()->getTolerancesScale());
-    params.buildGPUData = px::GpuActive();  // GPU contacts need it (and at most 64 vertices and faces: cooking caps them)
+    // GPU contacts need it (and at most 64 vertices and faces: cooking caps them); as dear to cook as without
+    params.buildGPUData = px::GpuActive() || (g_moves == kChoose && px::GpuPossible());
     PxConvexMesh* mesh = PxCreateConvexMesh(params, d, px::Physics()->getPhysicsInsertionCallback());
     if (!mesh) {
         ++g_hullFailures;
@@ -3991,6 +3999,7 @@ Overlaps MeasureOverlaps(PxRigidDynamic* a) {
 void ReportOffload(bool final, const Stats& s, uint32_t proxies, uint32_t waiting) {
     const OffStats& o = final ? g_offAll : g_off;
     uint64_t t = s.ticks ? s.ticks : 1;
+    const uint64_t steps = std::max<uint64_t>(1, t - std::min<uint64_t>(t, o.skippedTicks));  // (CatchUp skips ticks)
     const uint32_t awake = g_ownedMoved;
     uint64_t hb = 0;
     for (uint64_t h : o.handBacks) hb += h;
@@ -4009,7 +4018,8 @@ void ReportOffload(bool final, const Stats& s, uint32_t proxies, uint32_t waitin
         "shapes broke loose, %llu static shapes appeared, %llu bodies made static, %zu static bodies moving (%llu "
         "started, %llu came to rest); %llu proxy teleports; written %llu; %llu ticks without PhysX; fastest %.1f m/s (body %d, "
         "mass %.3g); ms/tick: native "
-        "%.2f, PhysX prepare %.2f, sync %.2f, step %.2f (whole step %.2f, max %.1f), write-back %.2f, total max %.1f",
+        "%.2f, PhysX prepare %.2f, sync %.2f, step %.2f, write-back %.2f, total max %.1f; %llu PhysX steps of %.1f ms "
+        "each from start to finish (max %.1f), the game waited %.2f ms for each",
         final ? " TOTAL" : "", g_tick, g_owned.size(), awake, proxies, waiting, o.takeovers, hb,
         o.handBacks[kKeepHeld], o.handBacks[kKeepNotFree], o.handBacks[kKeepVehicle], o.handBacks[kKeepConstraint],
         o.handBacks[kKeepWatchdog], o.handBacks[kKeepZone], o.handBacks[kKeepWater], o.handBacks[kKeepOutside],
@@ -4019,7 +4029,7 @@ void ReportOffload(bool final, const Stats& s, uint32_t proxies, uint32_t waitin
         o.staticReleased, o.newStatics, o.madeStatic, g_moving.size(), o.movingStarted, o.movingStopped,
         o.proxyTeleports, o.written, o.skippedTicks,
         g_maxSpeed, g_maxSpeedHandle, g_maxSpeedMass, s.nativeMs / t, s.prepareMs / t, s.syncMs / t, s.stepMs / t,
-        s.realStepMs / t, s.realStepMaxMs, s.writeMs / t, s.totalMaxMs);
+        s.writeMs / t, s.totalMaxMs, steps, s.realStepMs / double(steps), s.realStepMaxMs, s.stepMs / double(steps));
     if (!final) {
         const uint64_t* h = g_speedHist;
         const double n = double(std::max<uint64_t>(1, t));
@@ -4301,7 +4311,19 @@ void Report(bool final) {
                 final ? " TOTAL" : "", g.rigidContactCount, g.rigidPatchCount, g.foundLostPairs,
                 g.foundLostAggregatePairs, g.totalAggregatePairs, double(g.tempBufferCapacity) / 1048576.0,
                 double(g.collisionStackSize) / 1048576.0);
+            const double mb = 1048576.0;
+            LOG("shadow%s GPU memory: PhysX's heap %.0f MB (broadphase %.0f, narrowphase %.0f, solver %.0f, simulation %.0f, "
+                "other %.0f in use)",
+                final ? " TOTAL" : "", double(st.gpuMemHeap) / mb, double(st.gpuMemHeapBroadPhase) / mb,
+                double(st.gpuMemHeapNarrowPhase) / mb, double(st.gpuMemHeapSolver) / mb,
+                double(st.gpuMemHeapSimulation) / mb,
+                double(st.gpuMemHeapOther + st.gpuMemHeapArticulation + st.gpuMemHeapSimulationArticulation) / mb);
         }
+        if (uint64_t used = 0, budget = 0; px::VideoMemory(used, budget))
+            LOG("shadow%s video memory: the game has %.0f MB on the card (PhysX on the %s), Windows' budget for it is "
+                "%.0f MB%s",
+                final ? " TOTAL" : "", double(used) / 1048576.0, px::GpuActive() ? "GPU" : "CPU",
+                double(budget) / 1048576.0, used > budget ? ": OVER IT" : "");
     }
     if (!final) gpukernels::Report(unsigned(s.ticks));
     if (g_csv && !final) {
@@ -4360,6 +4382,385 @@ void Accumulate() {
 
 // ---- lifetime ----------------------------------------------------------------------------------------------
 
+// The scene's parameters, on the CPU or the GPU.
+px::WorldParams WorldFor(bool gpu) {
+    px::WorldParams p;
+    // PhysX steps after the native step, while the engine's workers wait: most cores are free then
+    p.threads = g_config.pxThreads > 0 ? g_config.pxThreads
+                                       : std::max(2, int(std::thread::hardware_concurrency()) - 4);
+    p.gravity = g_config.pxGravity;
+    p.staticFriction = p.dynamicFriction = g_config.pxFriction;
+    p.restitution = g_config.pxRestitution;
+    p.tgs = g_config.pxTgs;
+    p.stabilization = g_config.pxStabilization;
+    p.killKinematicPairs = g_config.pxKillKinematicPairs;
+    p.events = g_config.pxShadow == 3 ? &g_collector : nullptr;  // sleep/wake events keep physxAwake exact
+    p.reportContacts = g_config.pxImpacts || g_config.pxDamage;
+    p.noKinematicContacts = g_config.pxDebugNoKinematicContacts;
+    p.gpu = gpu;
+    p.gpuBroadphase = g_config.pxGpuBroadphase;
+    p.gpuContacts = unsigned(std::max(1024, g_config.pxGpuContacts));
+    p.gpuPatches = unsigned(std::max(1024, g_config.pxGpuPatches));
+    p.gpuPairs = unsigned(std::max(1024, g_config.pxGpuPairs));
+    p.gpuAggregatePairs = unsigned(std::max(1024, g_config.pxGpuAggregatePairs));
+    p.gpuAggregates = g_config.pxStaticAggregates > 0;
+    p.gpuPartitions = unsigned(std::clamp(g_config.pxGpuPartitions, 1, 32));
+    p.gpuSync = g_config.pxGpuSync;
+    return p;
+}
+// Static blocks go into a scene as aggregates unless its broadphase runs on the GPU ([PhysX] StaticAggregates=-1).
+bool AggregatesFor(bool gpu) {
+    return g_config.pxStaticAggregates > 0 || (g_config.pxStaticAggregates < 0 && !(gpu && g_config.pxGpuBroadphase));
+}
+
+// ---- PhysX on the CPU or the GPU ([PhysX] Gpu=1, CpuFirstBelowGB, GpuFrom) ----------------------------------------
+// A PhysX step on the GPU has a price that hardly depends on how much moves: it sorts the ends of every collider in
+// the level, copies tens of MB both ways and waits for the card several times, each time behind the game's frames.
+// In frustrum_tornado, with ~70 pieces awake and 240,000 static boxes (issue #2):
+// - it took 10 ms on an RTX 4090, and 28 ms with the card at its limit, where the CPU took 2;
+// - the card at its limit lost 23% of its frames to it;
+// - its buffers took 2.4 GB of video memory, and more with every static box built: on a 6 GB laptop card the game ran
+//   out of it, stalled for a second and crawled until the level was loaded again.
+// The GPU pays off when thousands of pieces move in a dense pile. Steps in ms on a 13900K and an RTX 4090, by pieces
+// awake (Acacia and Volkograd, 0.15-0.45 million static boxes; the same mission cut up, 1-2 million):
+//     awake       CPU     GPU     cut up: CPU   GPU
+//     under 500   1       3               2     12
+//     1-2,000     4-5     9-10            5     35
+//     3-4,000     8-11    11-12           11    37
+//     5-6,000     12-23   12-14           15    43
+//     6-8,000     14-27   13-14           19
+// So on a smaller card (CpuFirstBelowGB) a level starts on the CPU. PhysX moves to the GPU when GpuFrom pieces are awake
+// and the CPU's steps take longer than a tick, if the card has the memory, and back when few are awake, when memory runs
+// short, or when the GPU turns out slower. On a bigger card PhysX stays on the GPU from the level's start: nothing
+// changes over while you play, except off the GPU for good if the game runs out of video memory.
+// A move: a thread makes the other scene while PhysX goes on in this one (~0.4 s with the CUDA context). Then, between
+// two steps, another takes every actor out of this scene and puts it into the other, and the first step there finds all
+// contacts anew: 0.3-0.5 s in all with 7,000-10,000 bodies and 0.2 million static boxes, 1-1.5 s with 20,000 bodies or
+// 1.4 million boxes. That counts as a step that takes long: ticks pass without PhysX until it is done (loose debris stands
+// still meanwhile), nothing else touches PhysX, and actors the game's destructors release wait. Actors keep their
+// colliders, velocities and sleep.
+enum MoveState : int { kNoMove, kPreparing, kPrepareFailed, kReady, kMoving, kMoveFailed, kMoved };
+struct SceneMove {
+    std::thread thread;
+    std::atomic<int> state{kNoMove};
+    bool toGpu = false;
+    px::WorldParams world;
+    struct Static {
+        PxRigidActor* actor;
+        PxAggregate* agg;  // its aggregate in the old scene; after the move, in the new one (or null)
+        uint32_t boxes;
+    };
+    std::vector<Static> statics;
+    std::vector<PxActor*> bodies;  // everything else
+    uint64_t boxes = 0;
+    uint32_t startTick = 0;
+    double makeMs = 0.0, outMs = 0.0, inMs = 0.0, releaseMs = 0.0;
+    // diagnostics: actors the old scene still had; bodies asleep, and those the move woke
+    uint32_t left = 0, asleep = 0, putToSleep = 0;
+};
+SceneMove& g_move = *new SceneMove;  // (never destroyed: a thread may be running when the process ends)
+
+// the PhysX step from start to finish (ms) and the pieces awake, both lately (over ~20 steps)
+double g_stepEma = 0.0, g_awakeEma = 0.0;
+uint32_t g_stepsHere = 0;     // steps in this scene
+uint32_t g_contactPairs = 0;  // contact pairs PhysX keeps up, lately (UpdateLoad)
+uint32_t g_heavySteps = 0, g_lightSteps = 0, g_slowSteps = 0, g_tightTicks = 0;
+uint32_t g_gpuTurns = 0;      // moves to the GPU in this level
+uint32_t g_noGpuBefore = 0;   // no move to the GPU before this tick
+uint32_t g_noMoveBefore = 0;  // no move at all before this tick (a scene couldn't be made)
+uint32_t g_nextDebugMove = 0;
+// What steps cost on the CPU [0] and on the GPU [1] when PhysX last left it in this level (0: not been there). The
+// CPU's grow with the contact pairs (by pieces awake, a dense pile's steps take twice as long as a collapse's); the GPU's
+// hardly do.
+struct StepCost {
+    double ms = 0.0, pairs = 0.0;
+};
+StepCost g_costOn[2];
+
+// After a step's results: what ChooseBackend goes by. `ms`: the step from start to finish (0: not known).
+void UpdateLoad(double ms) {
+    if (ms > 0.0) {
+        // (a pile falling asleep or waking makes single steps of 100-200 ms: they don't count for more than a slow one)
+        const double capped = g_stepsHere < 20 ? ms : std::min(ms, 2.5 * g_stepEma + 5.0);
+        g_stepEma += (capped - g_stepEma) * (g_stepsHere < 20 ? 0.2 : 0.05);
+    }
+    g_awakeEma += (double(g_ownedMoved) - g_awakeEma) * 0.05;
+    if (g_moves == kChoose && g_stepsHere % 15 == 0) {
+        PxSimulationStatistics st;
+        px::Scene()->getSimulationStatistics(st);
+        g_contactPairs = st.nbDiscreteContactPairsTotal;
+    }
+}
+
+void MakeSceneThread() {
+    const uint64_t t0 = trace::Now();
+    const bool ok = px::MakeOther(g_move.world);
+    g_move.makeMs = Ms(t0, trace::Now());
+    g_move.state.store(ok ? kReady : kPrepareFailed, std::memory_order_release);
+}
+
+void MoveActorsThread() {
+    SceneMove& m = g_move;
+    px::ErrorsAreOthers(true);
+    PxScene* from = px::Scene();
+    PxScene* to = px::Other();
+    const uint64_t t0 = trace::Now();
+    std::vector<uint8_t> asleep(m.bodies.size(), 0);
+    for (size_t k = 0; k < m.bodies.size(); ++k)
+        if (const PxRigidDynamic* d = m.bodies[k]->is<PxRigidDynamic>())
+            asleep[k] = !(d->getRigidBodyFlags() & PxRigidBodyFlag::eKINEMATIC) && d->isSleeping();
+    std::vector<PxActor*> plain;  // static blocks without an aggregate
+    plain.reserve(m.statics.size());
+    for (SceneMove::Static& s : m.statics) {
+        if (!s.agg) {
+            plain.push_back(s.actor);
+            continue;
+        }
+        from->removeAggregate(*s.agg, false);
+        s.agg->removeActor(*s.actor);
+        s.agg->release();
+        s.agg = nullptr;
+    }
+    if (!plain.empty()) from->removeActors(plain.data(), PxU32(plain.size()), false);
+    if (!m.bodies.empty()) from->removeActors(m.bodies.data(), PxU32(m.bodies.size()), false);
+    m.left = from->getNbActors(PxActorTypeFlag::eRIGID_STATIC | PxActorTypeFlag::eRIGID_DYNAMIC);
+    const uint64_t t1 = trace::Now();
+    plain.clear();
+    const bool aggregates = AggregatesFor(m.toGpu);
+    for (SceneMove::Static& s : m.statics) {
+        if (aggregates) {
+            s.agg = px::Physics()->createAggregate(1, s.boxes + 1,
+                                                   PxGetAggregateFilterHint(PxAggregateType::eSTATIC, false));
+            if (s.agg && s.agg->addActor(*s.actor)) {
+                to->addAggregate(*s.agg);
+                continue;
+            }
+            if (s.agg) s.agg->release();
+            s.agg = nullptr;
+        }
+        plain.push_back(s.actor);
+    }
+    bool ok = plain.empty() || to->addActors(plain.data(), PxU32(plain.size()));
+    ok = ok && (m.bodies.empty() || to->addActors(m.bodies.data(), PxU32(m.bodies.size())));
+    m.asleep = m.putToSleep = 0;
+    for (size_t k = 0; ok && k < m.bodies.size(); ++k)
+        if (asleep[k]) {
+            PxRigidDynamic* d = m.bodies[k]->is<PxRigidDynamic>();
+            ++m.asleep;
+            if (d->isSleeping()) continue;  // (a body at rest with no wake time left goes in asleep)
+            d->putToSleep();
+            ++m.putToSleep;
+        }
+    const uint64_t t2 = trace::Now();
+    ok = ok && !px::OtherFailed();
+    if (ok) px::SwapToOther();  // (and releases the old scene)
+    if (ok && !m.toGpu && !g_config.gpuKernels) px::ReleaseCuda();
+    m.outMs = Ms(t0, t1);
+    m.inMs = Ms(t1, t2);
+    m.releaseMs = Ms(t2, trace::Now());
+    px::ErrorsAreOthers(false);
+    m.state.store(ok ? kMoved : kMoveFailed, std::memory_order_release);
+}
+
+// Between two steps: every actor is handed to the thread that moves them.
+void BeginMove() {
+    SceneMove& m = g_move;
+    m.statics.clear();
+    m.bodies.clear();
+    m.boxes = 0;
+    for (auto& [s, ss] : g_static)
+        for (auto& [k, b] : ss.blocks)
+            if (b.actor) {
+                m.statics.push_back({b.actor, b.agg, b.boxes});
+                m.boxes += b.boxes;
+            }
+    auto add = [&m](PxRigidDynamic* a) {
+        if (a) m.bodies.push_back(a);
+    };
+    for (auto& [b, e] : g_bodies) {
+        add(e.actor);
+        for (BodyEntry::Part& p : e.parts) add(p.actor);
+    }
+    for (auto& [b, s] : g_moving) add(s.actor);
+    add(g_player);
+    m.startTick = g_tick;
+    g_stepPending = true;  // as while a step runs (ReleaseActor, ReleaseBlock)
+    m.state.store(kMoving, std::memory_order_release);
+    m.thread = std::thread(MoveActorsThread);
+}
+
+// The actors are in the new scene, and the main thread's again. False: the move failed, PhysX is in pieces (GiveUp).
+bool FinishMove() {
+    SceneMove& m = g_move;
+    m.thread.join();
+    const bool ok = m.state.load(std::memory_order_acquire) == kMoved;
+    m.state.store(kNoMove, std::memory_order_release);
+    g_stepPending = false;
+    if (!ok) return false;
+    // the blocks' new aggregates, also of blocks that wait for their release
+    std::unordered_map<PxRigidActor*, PxAggregate*> agg;
+    agg.reserve(m.statics.size());
+    for (const SceneMove::Static& s : m.statics) agg.emplace(s.actor, s.agg);
+    auto fix = [&agg](PxRigidActor* a, PxAggregate*& g) {
+        if (auto it = agg.find(a); it != agg.end()) g = it->second;
+    };
+    for (auto& [s, ss] : g_static)
+        for (auto& [k, b] : ss.blocks) fix(b.actor, b.agg);
+    for (Deferred& d : g_deferred) fix(d.actor, d.agg);
+    g_staticAggregates = AggregatesFor(m.toGpu);
+    g_sleptAt = g_sleptCount = 0;  // no settle check before the new scene's first step to verify
+    g_wakeArmed = false;
+    g_firstStep = true;
+    g_stepEma = 0.0;
+    g_stepsHere = 0;
+    g_heavySteps = g_lightSteps = g_slowSteps = g_tightTicks = 0;
+    if (px::GpuActive()) gpukernels::Start();
+    g_gpuTurns += m.toGpu;
+    if (g_moves == kLeaveWhenFull) g_moves = kStay;  // (a bigger card that ran out of memory: the CPU from here on)
+    uint64_t used = 0, budget = 0;
+    const bool known = px::VideoMemory(used, budget);
+    LOG("offload: PhysX moved to the %s: %zu static blocks (%llu boxes) and %zu bodies (%u asleep, %u of them had to be "
+        "put back to sleep%s); the scene took %.0f ms to make, the actors %.0f ms out and %.0f ms in, the old scene %.0f ms "
+        "to release; %u ticks passed without PhysX; the game has %.0f MB on the card, its budget is %.0f MB",
+        m.toGpu ? "GPU" : "CPU", m.statics.size(), m.boxes, m.bodies.size(), m.asleep, m.putToSleep,
+        m.left ? "; ACTORS LEFT BEHIND" : "", m.makeMs, m.outMs, m.inMs, m.releaseMs, g_tick - m.startTick,
+        known ? double(used) / 1048576.0 : -1.0, known ? double(budget) / 1048576.0 : -1.0);
+    m.statics.clear();
+    m.bodies.clear();
+    return true;
+}
+
+// The level ends or PhysX failed: no thread runs after this. False: a move had failed (PhysX is in pieces).
+bool EndMove() {
+    SceneMove& m = g_move;
+    if (m.state.load(std::memory_order_acquire) == kNoMove) return true;
+    if (m.thread.joinable() && m.state.load(std::memory_order_acquire) < kMoving) {  // only a scene in the making
+        m.thread.join();
+        m.state.store(kNoMove, std::memory_order_release);
+        px::DropOther();
+        return true;
+    }
+    while (m.state.load(std::memory_order_acquire) == kMoving) Sleep(1);
+    return FinishMove();
+}
+
+// The card has the memory for PhysX: the CUDA context and the solver's buffers, and the broadphase's, which grow with
+// the colliders.
+bool RoomOnGpu(double& needMb, double& freeMb) {
+    uint64_t used = 0, budget = 0;
+    if (!px::VideoMemory(used, budget)) return true;  // can't tell
+    uint64_t boxes = 0;
+    for (auto& [s, ss] : g_static)
+        for (auto& [k, b] : ss.blocks) boxes += b.boxes;
+    for (auto& [b, e] : g_bodies) boxes += e.boxes;
+    // Measured (with our PhysX's smaller broadphase buffers): ~0.8 GB to begin with, the CUDA context included, ~1 KB a
+    // collider, and up to 1 GB more for the contacts of a pile with 6,000 pieces awake.
+    constexpr double kBaseMb = 1500.0, kBytesPerBox = 1200.0;
+    needMb = kBaseMb + double(boxes) * kBytesPerBox / 1048576.0;
+    freeMb = budget > used ? double(budget - used) / 1048576.0 : 0.0;
+    return needMb < freeMb;
+}
+
+// After the write-back, with no step running: where should PhysX run? True when the actors are on their way to the
+// other scene (this tick passes without PhysX).
+bool ChooseBackend() {
+    if (g_moves == kStay) return false;
+    SceneMove& m = g_move;
+    const int state = m.state.load(std::memory_order_acquire);
+    if (state == kPreparing) return false;
+    if (state == kPrepareFailed) {
+        m.thread.join();
+        m.state.store(kNoMove, std::memory_order_release);
+        LOG("offload: PhysX stays on the %s", px::GpuActive() ? "GPU" : "CPU");
+        if (m.toGpu) g_moves = kStay;  // no GPU: not asked again in this level (px::GpuPossible: nor in the next)
+        g_noMoveBefore = g_tick + 1800;
+        return false;
+    }
+    if (state == kReady) {
+        m.thread.join();
+        BeginMove();
+        return true;
+    }
+    if (g_tick < g_noMoveBefore) return false;
+    const bool onGpu = px::GpuActive();
+    const double awake = g_awakeEma;
+    const double from = double(std::max(1, g_config.pxGpuFrom));
+    char why[200] = "";
+    if (g_config.pxDebugMoveEvery > 0 && g_moves == kChoose) {
+        if (g_tick >= g_nextDebugMove) {
+            g_nextDebugMove = g_tick + uint32_t(g_config.pxDebugMoveEvery);
+            std::snprintf(why, sizeof(why), "DebugMoveEvery");
+        }
+    } else if (!onGpu) {
+        // The CPU can't keep up: its steps take as long as a tick (shorter ones finish while the game does other work, and
+        // PhysX would move for nothing: in two piles from steps of 13-15 ms to steps of 14-16). Half a second of it: a
+        // collapse, not a moment's; and not when the GPU was no faster in this level.
+        constexpr double kTickMs = 16.0;
+        g_heavySteps = awake >= from && g_stepEma >= std::max(kTickMs, 1.2 * g_costOn[1].ms) ? g_heavySteps + 1 : 0;
+        if (g_heavySteps >= 30 && g_tick >= g_noGpuBefore) {
+            double need = 0.0, room = 0.0;
+            // The GPU's steps grow with the static boxes. On an RTX 4090, the best case: 8 ms and 14 ms per million (10
+            // with 0.15 M, 14 with 0.45 M, 29 with 1.4 M). In a cut-up level with 1.4 M PhysX once went there from steps
+            // of 10 ms to steps of 29, and back: debris stood still for 2.5 s in all, for nothing.
+            uint64_t boxes = 0;
+            for (auto& [s, ss] : g_static)
+                for (auto& [k, b] : ss.blocks) boxes += b.boxes;
+            const double atBest = 8.0 + 14e-6 * double(boxes);
+            if (g_stepEma < 1.2 * atBest) {
+                g_noGpuBefore = g_tick + 120;  // (asked again in 2 s)
+            } else if (!RoomOnGpu(need, room)) {
+                g_noGpuBefore = g_tick + 1800;
+                static int logged = 0;
+                if (logged++ < 10)
+                    LOG("offload: %.0f pieces awake, PhysX steps of %.1f ms; it stays on the CPU: the GPU would need about "
+                        "%.0f MB of video memory and %.0f MB are left of the game's budget",
+                        awake, g_stepEma, need, room);
+            } else {
+                std::snprintf(why, sizeof(why), "its steps take %.1f ms on the CPU", g_stepEma);
+            }
+        }
+    } else {
+        const bool choose = g_moves == kChoose;
+        g_lightSteps = choose && awake < std::min(1000.0, from / 3.0) ? g_lightSteps + 1 : 0;
+        uint64_t used = 0, budget = 0;
+        if (g_tick % 60 == 0) g_tightTicks = px::VideoMemory(used, budget) && used > budget ? g_tightTicks + 60 : 0;
+        // what the CPU's steps would take now
+        const StepCost& cpu = g_costOn[0];
+        const double fixed = std::min(3.0, cpu.ms);
+        const double cpuMs = fixed + (cpu.ms - fixed) * std::max(1.0, g_contactPairs / std::max(1.0, cpu.pairs));
+        // longer than a tick, so the game waits for them: the card is slow, or busy with the game's frames
+        const bool slow = choose && g_stepsHere >= 120 && cpuMs > 0.0 && g_stepEma > 20.0 && g_stepEma > 1.5 * cpuMs;
+        g_slowSteps = slow ? g_slowSteps + 1 : 0;
+        // for 5-10 s the first time, then twice as long each time, up to some minutes: one building after another
+        // shouldn't send PhysX to and fro (loose debris stands still for a moment at every move)
+        if (g_lightSteps >= (300u << std::min(5u, g_gpuTurns ? g_gpuTurns - 1 : 0u))) {
+            std::snprintf(why, sizeof(why), "few pieces move");
+        } else if (g_tightTicks >= 180) {
+            std::snprintf(why, sizeof(why), "the game has %.0f MB on the card, over its budget of %.0f MB",
+                          double(used) / 1048576.0, double(budget) / 1048576.0);
+            g_noGpuBefore = g_tick + 3600;
+        } else if (g_slowSteps >= 60) {  // (2-4 s)
+            std::snprintf(why, sizeof(why), "its steps take %.1f ms on the GPU, about %.1f ms on the CPU", g_stepEma,
+                          cpuMs);
+        }
+    }
+    if (!why[0]) return false;
+    if (g_stepEma > 0.0) g_costOn[onGpu] = {g_stepEma, double(g_contactPairs)};
+    LOG("offload: tick %u, %.0f pieces awake, %u contact pairs, %s: PhysX goes to the %s", g_tick, awake,
+        g_contactPairs, why, onGpu ? "CPU" : "GPU");
+    m.toGpu = !onGpu;
+    m.world = WorldFor(m.toGpu);
+    m.state.store(kPreparing, std::memory_order_release);
+    m.thread = std::thread(MakeSceneThread);
+    return false;
+}
+
+// This card has PhysX on the CPU until the GPU pays off.
+bool CpuFirst() {
+    return g_config.pxGpu && g_config.pxGpuFrom > 0 && g_config.pxShadow == 3 && g_config.pxAsync &&
+           px::VideoCardGb() < g_config.pxCpuFirstBelowGb;
+}
+
 bool Start() {
     if (g_config.pxShadow == 3) {
         // Multiplayer replicates bodies itself. The network object's second field is the session state (names at
@@ -4374,33 +4775,38 @@ bool Start() {
             return false;
         }
     }
-    px::WorldParams p;
-    // PhysX steps after the native step, while the engine's workers wait: most cores are free then
-    p.threads = g_config.pxThreads > 0 ? g_config.pxThreads
-                                       : std::max(2, int(std::thread::hardware_concurrency()) - 4);
-    p.gravity = g_config.pxGravity;
-    p.staticFriction = p.dynamicFriction = g_config.pxFriction;
-    p.restitution = g_config.pxRestitution;
-    p.tgs = g_config.pxTgs;
-    p.stabilization = g_config.pxStabilization;
-    p.killKinematicPairs = g_config.pxKillKinematicPairs;
-    p.events = g_config.pxShadow == 3 ? &g_collector : nullptr;  // sleep/wake events keep physxAwake exact
-    p.reportContacts = g_config.pxImpacts || g_config.pxDamage;
-    p.noKinematicContacts = g_config.pxDebugNoKinematicContacts;
     physx::IG::gSleepDebugMinNodes = PxU32(std::max(0, g_config.pxDebugIslands));
     physx::IG::gActivateDebugHook = g_config.pxDebugIslands > 0 ? WakeHook : nullptr;
-    p.gpu = g_config.pxGpu;
-    p.gpuBroadphase = g_config.pxGpuBroadphase;
-    p.gpuContacts = unsigned(std::max(1024, g_config.pxGpuContacts));
-    p.gpuPatches = unsigned(std::max(1024, g_config.pxGpuPatches));
-    p.gpuPairs = unsigned(std::max(1024, g_config.pxGpuPairs));
-    p.gpuAggregatePairs = unsigned(std::max(1024, g_config.pxGpuAggregatePairs));
-    p.gpuPartitions = unsigned(std::clamp(g_config.pxGpuPartitions, 1, 32));
-    p.gpuSync = g_config.pxGpuSync;
     g_impacts.clear();
-    if (!px::CreateWorld(p)) return false;
-    if (px::GpuActive()) gpukernels::Start();
-    g_staticAggregates = g_config.pxStaticAggregates > 0 || (g_config.pxStaticAggregates < 0 && !px::GpuBroadphase());
+    const bool cpuFirst = CpuFirst();
+    g_moves = cpuFirst && px::GpuPossible() ? kChoose : kStay;
+    if (!px::CreateWorld(WorldFor(g_config.pxGpu && !cpuFirst))) return false;
+    if (px::GpuActive()) {
+        gpukernels::Start();
+        if (g_config.pxShadow == 3 && g_config.pxAsync) g_moves = kLeaveWhenFull;
+    }
+    g_staticAggregates = AggregatesFor(px::GpuActive());
+    g_firstStep = false;
+    g_stepEma = g_awakeEma = 0.0;
+    g_stepsHere = 0;
+    g_heavySteps = g_lightSteps = g_slowSteps = g_tightTicks = 0;
+    g_contactPairs = 0;
+    g_noGpuBefore = g_noMoveBefore = g_gpuTurns = 0;
+    g_costOn[0] = g_costOn[1] = StepCost{};
+    px::PretendVideoBudget(uint64_t(std::max(0, g_config.pxDebugVideoBudgetMb)) << 20);
+    g_nextDebugMove = g_tick + uint32_t(std::max(0, g_config.pxDebugMoveEvery));
+    if (uint64_t used = 0, budget = 0; px::VideoMemory(used, budget))
+        LOG("offload: graphics card: %s; the game has %.0f MB there, Windows' budget for it is %.0f MB",
+            px::VideoCard().c_str(), double(used) / 1048576.0, double(budget) / 1048576.0);
+    if (cpuFirst)
+        LOG("offload: PhysX starts on the CPU (a card with less than %d GB: [PhysX] CpuFirstBelowGB)%s",
+            g_config.pxCpuFirstBelowGb,
+            g_moves == kChoose
+                ? ""
+                : " and stays there (no NVIDIA driver with CUDA, no PhysXGpu_64.dll, or it failed before)");
+    if (g_moves == kChoose)
+        LOG("offload: ... and moves to the GPU while %d or more pieces are awake and its steps take long ([PhysX] GpuFrom)",
+            g_config.pxGpuFrom);
     g_active = true;
     g_offload = g_config.pxShadow == 3;
     g_async = g_offload && g_config.pxAsync;
@@ -4450,6 +4856,12 @@ bool Start() {
 void Stop() {
     if (!g_active) return;
     g_inStep.store(false);
+    const bool failedMove = !EndMove();  // (a move between the CPU and the GPU: its threads end first)
+    if (failedMove) {
+        g_broken = true;
+        px::DropOther();
+        px::AbandonWorld();
+    }
     if (g_stepPending) {  // async: the step started last tick must finish before anything is released
         px::Scene()->fetchResults(true);
         g_stepPending = false;
@@ -4508,6 +4920,8 @@ void Stop() {
     g_skipTick = false;
     g_pendingTicks = 0;
     px::DestroyWorld();
+    if (CpuFirst() && !g_config.gpuKernels) px::ReleaseCuda();  // (the next level starts on the CPU)
+    if (failedMove) g_broken = false;
     g_active = false;
     logx::Flush();  // the CSV rows queued for the log writer
     if (g_csv) std::fflush(g_csv);
@@ -4860,8 +5274,10 @@ bool Install() {
 // abandoned, not released. The next tick starts a new scene, on the CPU.
 void GiveUp() {
     LOG("offload: PhysX failed, handing %zu bodies back to the game; a new scene on the CPU takes over", g_owned.size());
+    EndMove();  // (the scene another thread is making)
     g_broken = true;
     g_stepPending = false;  // (Stop() would wait for it)
+    px::DropOther();
     px::AbandonWorld();
     Stop();
     g_broken = false;
@@ -4883,6 +5299,49 @@ void CheckOwnedAsleep(bool skipTick) {
     ReleaseSRWLockShared(&g_lock);
 }
 
+// This tick passes without PhysX, which is busy on other threads with its step or with a move between the CPU and the
+// GPU: what the game changes is kept for it. Called with g_lock held; releases it.
+void PassWithoutPhysX(uint64_t t0) {
+    g_skipTick = true;
+    ++g_off.skippedTicks;
+    CollectWhileStepping();
+    uint64_t t1 = trace::Now();
+    trace::Emit(trace::kPxPrepare, t0, t1, 0);
+    g_win.prepareMs += Ms(t0, t1);
+    g_preEnd = t1;
+    ReleaseSRWLockExclusive(&g_lock);
+    CheckOwnedAsleep(true);
+    g_inStep.store(true, std::memory_order_release);
+}
+
+// The owned bodies something other than PhysX changed since the last write-back: a script, a tool, an explosion
+// (CollectForward on PhysX's threads, idle now; the rest of the owned bodies are passed over).
+std::vector<std::pair<uint8_t*, BodyEntry*>>& ChangedByTheGame() {
+    static std::vector<std::pair<uint8_t*, BodyEntry*>> changed;
+    static std::vector<uint32_t> changedAt;
+    static std::atomic<uint32_t> nchanged;
+    const auto& owned = OwnedNow();
+    changedAt.resize(owned.size());
+    nchanged.store(0, std::memory_order_relaxed);
+    px::ParallelFor(owned.size(), 256, [](size_t lo, size_t hi) {
+        for (size_t k = lo; k < hi; ++k) {
+            BodyEntry& e = *g_ownedNow[k].second;
+            uint8_t* b = g_ownedNow[k].first;
+            if (!e.physxAwake && !e.pending && !BodyAwake(b) && (k + g_tick) % kQuietRecheck != 0) {
+                e.fwdMoved = e.fwdPushed = e.fwdWoken = false;  // resting, untouched: nothing to forward
+                continue;
+            }
+            CollectForwardPure(b, e);
+            if (e.fwdMoved || e.fwdPushed || e.fwdWoken)
+                changedAt[nchanged.fetch_add(1, std::memory_order_relaxed)] = uint32_t(k);
+        }
+    });
+    changed.clear();  // the few bodies something changed: the serial passes visit only those
+    for (uint32_t i = 0, nc = nchanged.load(); i < nc; ++i) changed.push_back(owned[changedAt[i]]);
+    for (auto& [b, e] : changed) CollectForwardFinish(b, *e);
+    return changed;
+}
+
 void OnPhysicsPre() {
     if (!g_config.pxShadow || td::State() != td::kPlay) return;
     if (!g_active && !Start()) {
@@ -4895,8 +5354,32 @@ void OnPhysicsPre() {
     ++g_tick;
     g_tickBuildMs = 0.0;
     g_tickBodyBuildMs = 0.0;
+    if (const int move = g_move.state.load(std::memory_order_acquire); move >= kMoving) {
+        // PhysX is on its way between the CPU and the GPU (ChooseBackend)
+        if (move == kMoving) {
+            PassWithoutPhysX(t0);
+            return;
+        }
+        if (!FinishMove()) {
+            ReleaseSRWLockExclusive(&g_lock);
+            GiveUp();
+            return;
+        }
+        // as after a step, but PhysX moved nothing: only what the game changed meanwhile
+        auto& changed = ChangedByTheGame();
+        for (auto& [b, e] : changed) Expect(b, *e);
+        for (auto& [b, e] : changed) {
+            ApplyForward(*e);
+            e->physxAwake = !e->actor->isSleeping();
+        }
+        ApplyPending();
+        ReleaseDeferred();
+        uint64_t t1 = trace::Now();
+        g_win.writeMs += Ms(t0, t1);
+        t0 = t1;
+    }
     if (g_stepPending && g_offload && g_config.pxCatchUp &&
-        g_pendingTicks + 2 <= uint32_t(std::max(1, g_config.pxCatchUpMax))) {
+        (g_firstStep || g_pendingTicks + 2 <= uint32_t(std::max(1, g_config.pxCatchUpMax)))) {
         // CatchUp: the step started at the end of the last tick isn't done (the game runs several ticks in this
         // frame). Rather than wait, this tick passes without PhysX and the next step covers it too. A step that is
         // about to finish is waited for.
@@ -4912,16 +5395,7 @@ void OnPhysicsPre() {
             done = g_stepDone.doneAt.load(std::memory_order_acquire) != 0;
         }
         if (!done) {
-            g_skipTick = true;
-            ++g_off.skippedTicks;
-            CollectWhileStepping();
-            uint64_t t1 = trace::Now();
-            trace::Emit(trace::kPxPrepare, t0, t1, 0);
-            g_win.prepareMs += Ms(t0, t1);
-            g_preEnd = t1;
-            ReleaseSRWLockExclusive(&g_lock);
-            CheckOwnedAsleep(true);
-            g_inStep.store(true, std::memory_order_release);
+            PassWithoutPhysX(t0);
             return;
         }
     }
@@ -4938,37 +5412,24 @@ void OnPhysicsPre() {
         AfterFetch();
         uint64_t f1 = trace::Now();
         uint64_t done = g_stepDone.doneAt.load(std::memory_order_acquire);
+        double load = 0.0;  // (UpdateLoad)
         if (done > g_kickAt) {
             double real = Ms(g_kickAt, done);
             g_win.realStepMs += real;
             g_win.realStepMaxMs = std::max(g_win.realStepMaxMs, real);
+            if (g_firstStep)
+                LOG("offload: the first step there took %.0f ms (%u ticks passed without PhysX)", real, g_pendingTicks);
+            else
+                load = real;
         }
+        g_firstStep = false;
+        ++g_stepsHere;
         double wait = Ms(t0, f1);
         g_win.stepMs += wait;  // the part of the step the game waited for
         g_win.stepMaxMs = std::max(g_win.stepMaxMs, g_lastKickMs + wait);
-        static std::vector<std::pair<uint8_t*, BodyEntry*>> changed;
-        static std::vector<uint32_t> changedAt;
-        static std::atomic<uint32_t> nchanged;
-        const auto& owned = OwnedNow();
-        changedAt.resize(owned.size());
-        nchanged.store(0, std::memory_order_relaxed);
-        px::ParallelFor(owned.size(), 256, [](size_t lo, size_t hi) {
-            for (size_t k = lo; k < hi; ++k) {
-                BodyEntry& e = *g_ownedNow[k].second;
-                uint8_t* b = g_ownedNow[k].first;
-                if (!e.physxAwake && !e.pending && !BodyAwake(b) && (k + g_tick) % kQuietRecheck != 0) {
-                    e.fwdMoved = e.fwdPushed = e.fwdWoken = false;  // resting, untouched: nothing to forward
-                    continue;
-                }
-                CollectForwardPure(b, e);
-                if (e.fwdMoved || e.fwdPushed || e.fwdWoken)
-                    changedAt[nchanged.fetch_add(1, std::memory_order_relaxed)] = uint32_t(k);
-            }
-        });
-        changed.clear();  // the few bodies something changed: the serial passes below visit only those
-        for (uint32_t i = 0, nc = nchanged.load(); i < nc; ++i) changed.push_back(owned[changedAt[i]]);
-        for (auto& [b, e] : changed) CollectForwardFinish(b, *e);
+        auto& changed = ChangedByTheGame();
         uint32_t written = WriteBackAll(&changed);
+        UpdateLoad(load);
         for (auto& [b, e] : changed) ApplyForward(*e);
         ApplyPending();
         ReleaseDeferred();
@@ -4982,6 +5443,10 @@ void OnPhysicsPre() {
             Accumulate();
         }
         t0 = f2;
+        if (ChooseBackend()) {  // the actors are on their way to the other scene
+            PassWithoutPhysX(t0);
+            return;
+        }
     }
     {
         PhaseScope ps(kPhRefresh);

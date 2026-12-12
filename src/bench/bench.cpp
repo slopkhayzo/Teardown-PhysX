@@ -37,6 +37,7 @@ uint64_t g_splashQpc = 0, g_menuQpc = 0;
 bool g_splashSkipped = false;
 uint64_t g_initQpc = 0;
 int g_warmTicks = 0;
+uint64_t g_ticks = 0;  // the game's, since it started
 double g_runTime = 0.0;
 double g_nextLog = 5.0;
 double g_holeAcc = 0.0;
@@ -704,11 +705,13 @@ void ToolTick() {
     CarveNow(spheres, hitBody, g_config.toolSound);  // spray: a few holes, at once
 }
 
-// Browse sessions run without the trace (an hour of it is gigabytes): frame rate and worst frame every 10 s of play.
-void BrowseFrameStats() {
+// Sessions without the trace (an hour of it is gigabytes): frame rate, ticks per second (60 unless the game can't keep
+// up) and the worst frame, every 10 s of play in browse sessions and once a minute in a player's log.
+void FrameStats(double every) {
     static uint64_t last = 0, windowStart = 0;
     static int frames = 0;
     static double worstMs = 0.0;
+    static uint64_t ticksAt = 0;
     const uint64_t now = trace::Now();
     if (td::State() != td::kPlay) {
         last = 0;
@@ -718,18 +721,20 @@ void BrowseFrameStats() {
         windowStart = now;
         frames = 0;
         worstMs = 0.0;
+        ticksAt = g_ticks;
     } else {
         worstMs = std::max(worstMs, Seconds(last, now) * 1000.0);
         ++frames;
     }
     last = now;
     const double span = Seconds(windowStart, now);
-    if (span < 10.0) return;
-    LOG("frames: %.0f fps over %.0f s, worst frame %.1f ms; bodies %d, simulated %d", frames / span, span, worstMs,
-        td::BodyCount(), td::SimulatedBodies());
+    if (span < every) return;
+    LOG("frames: %.0f fps over %.0f s, worst frame %.1f ms; %.0f ticks/s; bodies %d, simulated %d", frames / span, span,
+        worstMs, double(g_ticks - ticksAt) / span, td::BodyCount(), td::SimulatedBodies());
     windowStart = now;
     frames = 0;
     worstMs = 0.0;
+    ticksAt = g_ticks;
 }
 
 }  // namespace
@@ -780,7 +785,7 @@ void Init() {
 
 void OnFrame() {
     g_frameCarveMs = 0.0;
-    if (g_config.mode == "browse") BrowseFrameStats();
+    if (g_config.mode == "browse" || !g_config.traceEnabled) FrameStats(g_config.mode == "browse" ? 10.0 : 60.0);
     if (g_phase == Phase::WaitMenu) {
         uint64_t now = trace::Now();
         int st = td::State();
@@ -811,6 +816,7 @@ void OnFrame() {
 }
 
 void OnTick() {
+    ++g_ticks;
     if (g_config.toolEnabled && td::State() == td::kPlay) ToolTick();
     if (g_phase == Phase::Warmup) {
         if (++g_warmTicks == 30) TurnView();  // half a second in: the player is in place

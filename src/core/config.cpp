@@ -30,6 +30,7 @@ void Config::Load(const std::string& path) {
         hangKillSeconds = 30;
         pxShadow = 0;
         pxGpu = false;
+        pxCpuFirstBelowGb = 0;
         keepDebris = false;
         destructionBudgetMs = 0.0f;  // (the benchmarks before 2026-11-27 had no budget)
     }
@@ -185,6 +186,10 @@ void Config::Load(const std::string& path) {
     pxDamage = ReadBool(path, "PhysX", "Damage", pxDamage);
     pxDamageMax = int(ReadNum(path, "PhysX", "DamageMax", pxDamageMax));
     pxGpu = ReadBool(path, "PhysX", "Gpu", pxGpu);
+    pxCpuFirstBelowGb = int(ReadNum(path, "PhysX", "CpuFirstBelowGB", pxCpuFirstBelowGb));
+    pxGpuFrom = int(ReadNum(path, "PhysX", "GpuFrom", pxGpuFrom));
+    pxDebugMoveEvery = int(ReadNum(path, "PhysX", "DebugMoveEvery", pxDebugMoveEvery));
+    pxDebugVideoBudgetMb = int(ReadNum(path, "PhysX", "DebugVideoBudgetMb", pxDebugVideoBudgetMb));
     pxGpuBroadphase = ReadBool(path, "PhysX", "GpuBroadphase", pxGpuBroadphase);
     pxGpuContacts = int(ReadNum(path, "PhysX", "GpuContacts", pxGpuContacts));
     pxGpuPatches = int(ReadNum(path, "PhysX", "GpuPatches", pxGpuPatches));

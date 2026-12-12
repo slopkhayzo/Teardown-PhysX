@@ -1,0 +1,35 @@
+diff --git a/physx/source/lowlevelaabb/src/BpAABBManager.cpp b/physx/source/lowlevelaabb/src/BpAABBManager.cpp
+index c85c59f..865ef2c 100644
+--- a/physx/source/lowlevelaabb/src/BpAABBManager.cpp
++++ b/physx/source/lowlevelaabb/src/BpAABBManager.cpp
+@@ -1597,6 +1597,8 @@ public:
+ class ProcessAggPairsParallelTask : public ProcessAggPairsBase
+ {
+ public:
++	// TeardownPhysX: up to 256 pairs per task instead of 16 (processAggregatePairsParallel)
++	static const PxU32 MaxPairs = 256;
+ 	PersistentPairs* mPersistentPairs[MaxPairs];
+ 	Bp::AggPair mAggPairs[MaxPairs];
+ 	PxU32 mNbPairs;
+@@ -1826,6 +1828,12 @@ static void processAggregatePairsParallel(AggPairMap& map, AABBManager& manager,
+ 
+ 	manager.mMapLock.lock();
+ 
++	// TeardownPhysX: all pairs are handed out in every step, also those of sleeping bodies, and submitting a task is a
++	// system call that wakes all waiting workers. With 16 pairs a task that took one thread 8 ms per step in a level with
++	// 11,000 pieces at rest, the other threads waiting. Now 64 tasks at most up to 16,384 pairs, and 256 pairs a task
++	// beyond that. The results are gathered in the order of the tasks, so they stay the same.
++	const PxU32 pairsPerTask = PxClamp<PxU32>(map.size() / 64, 16, ProcessAggPairsParallelTask::MaxPairs);
++
+ 	ProcessAggPairsParallelTask* task = PX_PLACEMENT_NEW(flushPool.allocate(sizeof(ProcessAggPairsParallelTask)), ProcessAggPairsParallelTask)(0, &manager.mMapLock, &manager, &map, taskName);
+ 
+ 	PxU32 startIdx = pairTasks.size();
+@@ -1834,7 +1842,7 @@ static void processAggregatePairsParallel(AggPairMap& map, AABBManager& manager,
+ 	{
+ 		task->mAggPairs[task->mNbPairs] = iter->first;
+ 		task->mPersistentPairs[task->mNbPairs++] = iter->second;
+-		if (task->mNbPairs == ProcessAggPairsParallelTask::MaxPairs)
++		if (task->mNbPairs == pairsPerTask)
+ 		{
+ 			pairTasks.pushBack(task);
+ 			task->setContinuation(continuation);

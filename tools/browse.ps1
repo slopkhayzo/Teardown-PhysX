@@ -116,7 +116,7 @@ if ($Player) {
         # you are at the keyboard: no hang watchdog (a minimized game may stop running frames). Defaults=dev: the
         # plugin's development defaults (the keys here override them).
         'Session' = [ordered]@{ Defaults = 'dev'; Mode = 'browse'; HangKillSeconds = 0 }
-        'PhysX'   = [ordered]@{ Shadow = 3; Gpu = 1; LogEvery = 60 }
+        'PhysX'   = [ordered]@{ Shadow = 3; Gpu = 1; CpuFirstBelowGB = 16; LogEvery = 60 }  # (as players get it)
         'Fix'     = [ordered]@{ KeepDebris = 1 }
         'Tool'    = [ordered]@{ Enabled = 1 }
     }

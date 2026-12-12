@@ -78,8 +78,11 @@ target_link_libraries(TeardownPhysX PRIVATE minhook physx_static psapi)
 # Ultimate ASI Loader loads *.asi files.
 set_target_properties(TeardownPhysX PROPERTIES SUFFIX ".asi")
 if(TDPX_PHYSX_GPU)
-    # under the name PhysX looks for (PX_PHYSX_GPU_SHARED_LIB_NAME); the install scripts put it next to the plugin
-    add_custom_command(TARGET TeardownPhysX POST_BUILD
+    # under the name PhysX looks for (PX_PHYSX_GPU_SHARED_LIB_NAME); the install scripts put it next to the plugin. A
+    # target of its own, looked at in every build: as a step after linking the plugin it missed a GPU module built anew
+    # when the plugin itself had nothing to link.
+    add_custom_target(PhysXGpuModule ALL
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PHYSX_LIBDIR}/PhysXGpu.dll
-                $<TARGET_FILE_DIR:TeardownPhysX>/PhysXGpu_64.dll)
+                ${CMAKE_BINARY_DIR}/PhysXGpu_64.dll
+        VERBATIM)
 endif()

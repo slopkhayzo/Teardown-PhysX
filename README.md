@@ -11,7 +11,7 @@
 An ASI plugin for Teardown (Steam, 2.3.0) that hands free debris to NVIDIA PhysX 5 (on the GPU or the CPU) and
 fixes stutters in the game's destruction code. Ultimate ASI Loader loads it as the game's `dxgi.dll`.
 
-Current release: **v1.0.4** (for Teardown 2.3.0)
+Current release: **v1.0.5** (for Teardown 2.3.0)
 
 ## Install
 
@@ -25,7 +25,8 @@ Each release has two archives with the same plugin:
   loads plugins from. Keep your loader.
 
 PhysX runs on the GPU with an NVIDIA GeForce GTX 16 / RTX 20 series or newer (driver 570 or newer), otherwise on the
-CPU. The archives' README.txt (the same text as [tools/package/README.txt](tools/package/README.txt)) has the
+CPU. On cards with less than 16 GB it starts on the CPU too, and uses the GPU only while thousands of pieces move at
+once. The archives' README.txt (the same text as [tools/package/README.txt](tools/package/README.txt)) has the
 requirements, the settings and how to uninstall.
 [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) is MIT-licensed; the archive with it
 includes its licence.
@@ -50,10 +51,19 @@ Needs Visual Studio with the v143 (14.44) toolset, CMake and Ninja (both ship wi
 12.8 toolkit for the GPU build.
 
 1. `git submodule update --init`
-2. `git -C third_party/physx-sdk apply ../patches/physx-sdk-gpu-archs.patch ../patches/physx-sdk-sleep.patch`
-   (the first lets `build_physx_gpu.cmd` pick the GPU architectures to compile; the second keeps bodies the plugin
-   puts to sleep asleep, reports those its solver moves anyway, and adds the island diagnostics behind
-   `[PhysX] DebugIslands`)
+2. `git -C third_party/physx-sdk apply ../patches/physx-sdk-gpu-archs.patch ../patches/physx-sdk-sleep.patch
+   ../patches/physx-sdk-bp-memory.patch ../patches/physx-sdk-cuda-context.patch
+   ../patches/physx-sdk-cpu-batches.patch` (one command)
+   - `gpu-archs` lets `build_physx_gpu.cmd` pick the GPU architectures to compile.
+   - `sleep` keeps bodies the plugin puts to sleep asleep, reports those its solver moves anyway, and adds the island
+     diagnostics behind `[PhysX] DebugIslands`.
+   - `bp-memory` cuts the GPU broadphase's video memory to about a quarter (a level is hundreds of thousands of static
+     boxes, at 3-6 KB each before).
+   - `cuda-context` fixes PhysX launching a released CUDA context's kernels when a new context manager gets the old
+     one's address.
+   - `cpu-batches` hands the CPU broadphase's aggregate pairs to the worker threads up to 256 at a time instead of 16.
+     Every pair is handed out in every step, also those of sleeping pieces, and each hand-out wakes the workers: in a
+     level cut to pieces that alone took 8 ms per step.
 3. `tools\build_physx_gpu.cmd` (PhysX with GPU support, for every GPU generation it supports: Volta and Turing to
    Blackwell, plus PTX for newer ones; `tools\build_physx_gpu.cmd 89 89` builds for one, here RTX 40) or
    `tools\build_physx.cmd` (CPU only)

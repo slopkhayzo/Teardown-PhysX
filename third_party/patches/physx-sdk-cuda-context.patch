@@ -1,0 +1,69 @@
+diff --git a/physx/source/cudamanager/src/CudaContextManager.cpp b/physx/source/cudamanager/src/CudaContextManager.cpp
+index 5173e59..086b66e 100644
+--- a/physx/source/cudamanager/src/CudaContextManager.cpp
++++ b/physx/source/cudamanager/src/CudaContextManager.cpp
+@@ -93,6 +93,8 @@ namespace physx
+ 
+ PxCudaContext* createCudaContext(CUdevice device, PxDeviceAllocatorCallback* deviceCallback, PxPinnedHostAllocatorCallback* pinnedHostCallback, bool launchSynchronous);
+ 
++void PxgForgetCudaContext(PxCudaContextManager* cudaContextManager);	// TeardownPhysX: PxgPhysXGpu.cpp
++
+ class CudaCtxMgr : public PxCudaContextManager, public PxUserAllocated
+ {
+ public:
+@@ -573,6 +575,8 @@ void CudaCtxMgr::acquireReference()
+ 
+ CudaCtxMgr::~CudaCtxMgr()
+ {
++	PxgForgetCudaContext(this);	// TeardownPhysX (PxgPhysXGpu.cpp)
++
+ 	PX_ASSERT(mRefCount == 0);
+ 	if (mCudaCtx)
+ 	{
+diff --git a/physx/source/physxgpu/src/PxgPhysXGpu.cpp b/physx/source/physxgpu/src/PxgPhysXGpu.cpp
+index e3b9773..7a64b64 100644
+--- a/physx/source/physxgpu/src/PxgPhysXGpu.cpp
++++ b/physx/source/physxgpu/src/PxgPhysXGpu.cpp
+@@ -73,6 +73,27 @@ PxgPhysXGpu& PxgPhysXGpu::getInstance()
+ 
+ //----------------------------------------------------------------------------//
+ 
++// TeardownPhysX
++void PxgPhysXGpu::forgetCudaContext(PxCudaContextManager* cudaContextManager)
++{
++	if(!sInstance)
++		return;
++	const KernelWranglerMap::Entry* entry = sInstance->mKernelWranglerInstances.find(cudaContextManager);
++	if(!entry)
++		return;
++	PxgCudaKernelWranglerManager* wrangler = entry->second;
++	sInstance->mKernelWranglerInstances.erase(cudaContextManager);
++	PX_DELETE(wrangler);
++}
++
++namespace physx
++{
++void PxgForgetCudaContext(PxCudaContextManager* cudaContextManager)	// for CudaCtxMgr, which doesn't know PxgPhysXGpu
++{
++	PxgPhysXGpu::forgetCudaContext(cudaContextManager);
++}
++}
++
+ PxsParticleBuffer* PxgPhysXGpu::createParticleBuffer(PxU32 maxNumParticles, PxCudaContextManager& cudaContextManager)
+ {
+ 	PxgParticleBuffer* particleBuffer =  PX_NEW(PxgParticleBuffer)(maxNumParticles, cudaContextManager);
+diff --git a/physx/source/physxgpu/src/PxgPhysXGpu.h b/physx/source/physxgpu/src/PxgPhysXGpu.h
+index c8f7e6f..1ae2fcd 100644
+--- a/physx/source/physxgpu/src/PxgPhysXGpu.h
++++ b/physx/source/physxgpu/src/PxgPhysXGpu.h
+@@ -88,6 +88,10 @@ public:
+ 		
+ 	static PxgPhysXGpu&								getInstance();
+ 
++		// TeardownPhysX: a CUDA context manager is going away, and with it the kernels found for it. The map kept them by the
++		// manager's address: a later manager at the same address got the old context's kernels (CUDA error 400, invalid handle).
++		static void forgetCudaContext(PxCudaContextManager* cudaContextManager);
++
+ private:
+ 	PxgPhysXGpu()			{}
+ 	virtual ~PxgPhysXGpu()	{}

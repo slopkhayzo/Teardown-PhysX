@@ -6,9 +6,14 @@
 
 #include <windows.h>
 
+#include <dxgi1_4.h>
+
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <cstring>
 #include <iterator>
+#include <string>
 
 #include "core/log.h"
 
@@ -20,22 +25,35 @@ namespace {
 
 std::atomic<bool> g_failed{false};
 bool g_gpu = false;  // the current scene runs on the GPU
+// the second scene (MakeOther), and whose errors this thread makes
+bool g_otherGpu = false;
+std::atomic<bool> g_otherFailed{false};
+thread_local bool t_othersErrors = false;
 
 class ErrorLog : public PxErrorCallback {
 public:
     void reportError(PxErrorCode::Enum code, const char* message, const char* file, int line) override {
-        // warnings (e.g. a sliver of a hull the GPU leaves to the CPU) have their own, smaller allowance
+        // warnings have their own, smaller allowance
         if (code == PxErrorCode::eDEBUG_WARNING || code == PxErrorCode::ePERF_WARNING) {
-            if (++warnings_ <= 5) LOG("physx warning %d: %s (%s:%d)", int(code), message, file, line);
+            if (std::strstr(message, "oblong shape")) {  // every level has a few (reported as a fault in issue #2)
+                if (!slivers_.exchange(true))
+                    LOG("physx: a piece too thin for collisions on the GPU: PhysX does those on the CPU (normal)");
+            } else if (++warnings_ <= 5) {
+                LOG("physx warning %d: %s (%s:%d)", int(code), message, file, line);
+            }
         } else if (++count_ <= 200) {
             LOG("physx error %d: %s (%s:%d)", int(code), message, file, line);
         }
         // the GPU pipeline reports CUDA failures as internal errors, then refuses to simulate (abort)
-        if (code == PxErrorCode::eABORT || (g_gpu && code == PxErrorCode::eINTERNAL_ERROR)) g_failed.store(true);
+        const bool others = t_othersErrors;
+        if (code == PxErrorCode::eABORT || ((others ? g_otherGpu : g_gpu) && code == PxErrorCode::eINTERNAL_ERROR) ||
+            (others && code == PxErrorCode::eOUT_OF_MEMORY))
+            (others ? g_otherFailed : g_failed).store(true);
     }
 
 private:
     int count_ = 0, warnings_ = 0;
+    std::atomic<bool> slivers_{false};
 };
 
 PxDefaultAllocator g_alloc;
@@ -44,9 +62,10 @@ PxFoundation* g_foundation = nullptr;
 PxPhysics* g_physics = nullptr;
 PxDefaultCpuDispatcher* g_dispatcher = nullptr;
 PxScene* g_scene = nullptr;
+PxScene* g_other = nullptr;
 PxMaterial* g_material = nullptr;
-PxCudaContextManager* g_cuda = nullptr;  // kept for the process's lifetime, like the foundation
-bool g_cudaTried = false;
+PxCudaContextManager* g_cuda = nullptr;  // kept once made, like the foundation
+std::atomic<bool> g_cudaFailed{false};   // no CUDA context to be had, or its scene failed: the CPU from then on
 
 // Everything collides that the game's collision filter lets collide (kFilterGame, world.h); PhysX itself skips
 // static-static and kinematic-kinematic pairs. Pairs with a simulated dynamic actor also report contacts above
@@ -77,25 +96,32 @@ PxFilterFlags FilterAll(PxFilterObjectAttributes a0, PxFilterData d0, PxFilterOb
 
 // PhysX looks its GPU module up by name (GetModuleHandle, then the DLL search path, which starts at the game's
 // folder): load it from the plugin's own folder first.
-bool LoadGpuModule() {
-    if (GetModuleHandleW(L"PhysXGpu_64.dll")) return true;
+std::wstring GpuModulePath() {
     HMODULE self = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                       reinterpret_cast<LPCWSTR>(&LoadGpuModule), &self);
+                       reinterpret_cast<LPCWSTR>(&GpuModulePath), &self);
     wchar_t path[MAX_PATH + 32];
     DWORD n = GetModuleFileNameW(self, path, MAX_PATH);
     while (n > 0 && path[n - 1] != L'\\') --n;
     wcscpy_s(path + n, std::size(path) - n, L"PhysXGpu_64.dll");
-    if (LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) return true;
-    LOG("physx: GPU: could not load %ls (error %lu)", path, GetLastError());
+    return path;
+}
+bool LoadGpuModule() {
+    if (GetModuleHandleW(L"PhysXGpu_64.dll")) return true;
+    const std::wstring path = GpuModulePath();
+    if (LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH)) return true;
+    LOG("physx: GPU: could not load %ls (error %lu)", path.c_str(), GetLastError());
     return false;
 }
 
-// The CUDA context, created on first use; null when there is no usable NVIDIA GPU (the scene then runs on the CPU).
+// The CUDA context, created on first use (~0.3 s); null when there is no usable NVIDIA GPU (the scene then runs on
+// the CPU).
 PxCudaContextManager* Cuda(bool sync) {
-    if (g_cudaTried) return g_cuda;
-    g_cudaTried = true;
-    if (!LoadGpuModule()) return nullptr;
+    if (g_cuda || g_cudaFailed.load()) return g_cuda;
+    if (!LoadGpuModule()) {
+        g_cudaFailed.store(true);
+        return nullptr;
+    }
     PxCudaContextManagerDesc desc;
     g_cuda = PxCreateCudaContextManager(*g_foundation, desc, PxGetProfilerCallback(), sync);
     if (g_cuda && !g_cuda->contextIsValid()) {
@@ -104,6 +130,7 @@ PxCudaContextManager* Cuda(bool sync) {
     }
     if (!g_cuda) {
         LOG("physx: GPU: no CUDA context (no NVIDIA GPU or driver too old)");
+        g_cudaFailed.store(true);
         return nullptr;
     }
     int driver = g_cuda->getDriverVersion();
@@ -111,6 +138,50 @@ PxCudaContextManager* Cuda(bool sync) {
         g_cuda->getMultiprocessorCount(), g_cuda->getClockRate() / 1000, double(g_cuda->getDeviceTotalMemBytes()) / 1e9,
         driver / 1000, driver % 1000 / 10, sync ? ", synchronous launches" : "");
     return g_cuda;
+}
+
+// A scene on the CPU or the GPU (p.gpu), or null.
+PxScene* NewScene(const WorldParams& p) {
+    PxSceneDesc sd(g_physics->getTolerancesScale());
+    sd.gravity = PxVec3(0.0f, p.gravity, 0.0f);
+    sd.cpuDispatcher = g_dispatcher;
+    sd.filterShader = FilterAll;
+    sd.simulationEventCallback = p.events;
+    sd.broadPhaseType = PxBroadPhaseType::ePABP;
+    sd.solverType = p.tgs ? PxSolverType::eTGS : PxSolverType::ePGS;
+    sd.flags |= PxSceneFlag::eENABLE_PCM | PxSceneFlag::eENABLE_ACTIVE_ACTORS;  // (5.12: patch friction only)
+    if (p.stabilization) sd.flags |= PxSceneFlag::eENABLE_STABILIZATION;
+    if (p.killKinematicPairs) sd.kineKineFilteringMode = sd.staticKineFilteringMode = PxPairFilteringMode::eKILL;
+    sd.sceneQueryUpdateMode = PxSceneQueryUpdateMode::eBUILD_DISABLED_COMMIT_DISABLED;  // nothing raycasts this scene
+    if (p.gpu) {
+        if (!Cuda(p.gpuSync)) return nullptr;
+        sd.cudaContextManager = g_cuda;
+        sd.flags |= PxSceneFlag::eENABLE_GPU_DYNAMICS;
+        if (p.gpuBroadphase) sd.broadPhaseType = PxBroadPhaseType::eGPU;
+        PxGpuDynamicsMemoryConfig& m = sd.gpuDynamicsConfig;
+        m.maxRigidContactCount = p.gpuContacts;
+        m.maxRigidPatchCount = p.gpuPatches;
+        m.foundLostPairsCapacity = p.gpuPairs;
+        // aggregates are for the CPU's broadphase (shadow.cpp: StaticAggregates): their buffers on the GPU stay small
+        const bool aggregates = p.gpuBroadphase && p.gpuAggregates;
+        m.foundLostAggregatePairsCapacity = aggregates ? p.gpuPairs : 1024;
+        m.totalAggregatePairsCapacity = aggregates ? p.gpuAggregatePairs : 1024;
+        // nothing deformable or particle-based in this scene
+        m.maxDeformableSurfaceContacts = m.maxDeformableVolumeContacts = m.maxParticleContacts = 1024;
+        sd.gpuMaxNumPartitions = std::clamp(PxNextPowerOfTwo(std::max(p.gpuPartitions, 1u) - 1), 1u, 32u);
+    }
+    PxScene* s = g_physics->createScene(sd);
+    if (!s) return nullptr;
+    LOG("physx: %d.%d.%d scene created (%s, %d CPU threads, %s, gravity %.2f, friction %.2f/%.2f, restitution %.2f)",
+        PX_PHYSICS_VERSION_MAJOR, PX_PHYSICS_VERSION_MINOR, PX_PHYSICS_VERSION_BUGFIX,
+        !p.gpu ? "CPU" : sd.broadPhaseType == PxBroadPhaseType::eGPU ? "GPU dynamics + GPU broadphase" : "GPU dynamics",
+        p.threads, p.tgs ? "TGS" : "PGS", p.gravity, p.staticFriction, p.dynamicFriction, p.restitution);
+    if (p.gpu)
+        LOG("physx: GPU buffers: %u contacts, %u patches, %u found/lost pairs, %u aggregate pairs, %u partitions",
+            sd.gpuDynamicsConfig.maxRigidContactCount, sd.gpuDynamicsConfig.maxRigidPatchCount,
+            sd.gpuDynamicsConfig.foundLostPairsCapacity, sd.gpuDynamicsConfig.totalAggregatePairsCapacity,
+            sd.gpuMaxNumPartitions);
+    return s;
 }
 
 }  // namespace
@@ -128,62 +199,82 @@ bool CreateWorld(const WorldParams& p) {
         return false;
     }
     g_dispatcher = PxDefaultCpuDispatcherCreate(PxU32(p.threads > 0 ? p.threads : 1));
-    PxSceneDesc sd(g_physics->getTolerancesScale());
-    sd.gravity = PxVec3(0.0f, p.gravity, 0.0f);
-    sd.cpuDispatcher = g_dispatcher;
-    sd.filterShader = FilterAll;
-    sd.simulationEventCallback = p.events;
     g_reportImpacts = p.events != nullptr && p.reportContacts;
     g_noKinematicContacts = p.noKinematicContacts;
-    sd.broadPhaseType = PxBroadPhaseType::ePABP;
-    sd.solverType = p.tgs ? PxSolverType::eTGS : PxSolverType::ePGS;
-    sd.flags |= PxSceneFlag::eENABLE_PCM | PxSceneFlag::eENABLE_ACTIVE_ACTORS;  // (5.12: patch friction only)
-    if (p.stabilization) sd.flags |= PxSceneFlag::eENABLE_STABILIZATION;
-    if (p.killKinematicPairs) sd.kineKineFilteringMode = sd.staticKineFilteringMode = PxPairFilteringMode::eKILL;
-    sd.sceneQueryUpdateMode = PxSceneQueryUpdateMode::eBUILD_DISABLED_COMMIT_DISABLED;  // nothing raycasts this scene
-    g_gpu = false;
-    if (p.gpu && Cuda(p.gpuSync)) {
-        sd.cudaContextManager = g_cuda;
-        sd.flags |= PxSceneFlag::eENABLE_GPU_DYNAMICS;
-        if (p.gpuBroadphase) sd.broadPhaseType = PxBroadPhaseType::eGPU;
-        PxGpuDynamicsMemoryConfig& m = sd.gpuDynamicsConfig;
-        m.maxRigidContactCount = p.gpuContacts;
-        m.maxRigidPatchCount = p.gpuPatches;
-        m.foundLostPairsCapacity = p.gpuPairs;
-        m.foundLostAggregatePairsCapacity = p.gpuPairs;
-        m.totalAggregatePairsCapacity = p.gpuAggregatePairs;
-        // nothing deformable or particle-based in this scene
-        m.maxDeformableSurfaceContacts = m.maxDeformableVolumeContacts = m.maxParticleContacts = 1024;
-        sd.gpuMaxNumPartitions = std::clamp(PxNextPowerOfTwo(std::max(p.gpuPartitions, 1u) - 1), 1u, 32u);
-        g_gpu = true;
-    }
-    g_scene = g_physics->createScene(sd);
-    if (!g_scene && g_gpu) {
-        LOG("physx: createScene failed on the GPU, trying the CPU");
-        sd.cudaContextManager = nullptr;
-        sd.flags.clear(PxSceneFlag::eENABLE_GPU_DYNAMICS);
-        sd.broadPhaseType = PxBroadPhaseType::ePABP;
+    g_gpu = p.gpu;
+    g_scene = NewScene(p);
+    if (!g_scene && p.gpu) {
+        LOG("physx: no scene on the GPU, trying the CPU");
+        WorldParams cpu = p;
+        cpu.gpu = false;
         g_gpu = false;
-        g_scene = g_physics->createScene(sd);
+        g_failed.store(false);  // (the GPU's failure, not the CPU scene's)
+        g_scene = NewScene(cpu);
     }
     if (!g_scene) {
         LOG("physx: createScene failed");
         return false;
     }
     g_material = g_physics->createMaterial(p.staticFriction, p.dynamicFriction, p.restitution);
-    LOG("physx: %d.%d.%d scene created (%s, %d CPU threads, %s, gravity %.2f, friction %.2f/%.2f, restitution %.2f)",
-        PX_PHYSICS_VERSION_MAJOR, PX_PHYSICS_VERSION_MINOR, PX_PHYSICS_VERSION_BUGFIX,
-        !g_gpu ? "CPU" : sd.broadPhaseType == PxBroadPhaseType::eGPU ? "GPU dynamics + GPU broadphase" : "GPU dynamics",
-        p.threads, p.tgs ? "TGS" : "PGS", p.gravity, p.staticFriction, p.dynamicFriction, p.restitution);
-    if (g_gpu)
-        LOG("physx: GPU buffers: %u contacts, %u patches, %u found/lost pairs, %u aggregate pairs, %u partitions",
-            sd.gpuDynamicsConfig.maxRigidContactCount, sd.gpuDynamicsConfig.maxRigidPatchCount,
-            sd.gpuDynamicsConfig.foundLostPairsCapacity, sd.gpuDynamicsConfig.totalAggregatePairsCapacity,
-            sd.gpuMaxNumPartitions);
     return true;
 }
 
+bool MakeOther(const WorldParams& p) {
+    if (g_other || !g_physics || !g_dispatcher) return false;
+    ErrorsAreOthers(true);
+    g_otherFailed.store(false);
+    g_otherGpu = p.gpu;
+    g_other = NewScene(p);
+    if (g_other && g_otherFailed.load()) DropOther();
+    if (!g_other && p.gpu) {  // (out of video memory, or CUDA broke)
+        if (g_cuda) g_cuda->release();
+        g_cuda = nullptr;
+        g_cudaFailed.store(true);
+    }
+    ErrorsAreOthers(false);
+    if (!g_other) LOG("physx: no second scene on the %s", p.gpu ? "GPU" : "CPU");
+    return g_other != nullptr;
+}
+
+PxScene* Other() { return g_other; }
+
+void SwapToOther() {
+    PxScene* old = g_scene;
+    g_scene = g_other;
+    g_gpu = g_otherGpu;
+    g_other = nullptr;
+    if (old) old->release();
+}
+
+void DropOther() {
+    if (!g_other) return;
+    if (g_otherGpu && g_otherFailed.load()) {  // left alone: releasing it would run into the broken GPU state
+        g_cuda = nullptr;
+        g_cudaFailed.store(true);
+    } else {
+        g_other->release();
+    }
+    g_other = nullptr;
+}
+
+void ErrorsAreOthers(bool on) { t_othersErrors = on; }
+bool OtherFailed() { return g_otherFailed.load(); }
+
+bool GpuPossible() {
+    if (g_cudaFailed.load()) return false;
+    static const bool present = [] {
+        wchar_t path[MAX_PATH + 32];
+        UINT n = GetSystemDirectoryW(path, MAX_PATH);
+        if (!n || n >= MAX_PATH) return false;
+        wcscpy_s(path + n, std::size(path) - n, L"\\nvcuda.dll");
+        if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return false;
+        return GetModuleHandleW(L"PhysXGpu_64.dll") || GetFileAttributesW(GpuModulePath().c_str()) != INVALID_FILE_ATTRIBUTES;
+    }();
+    return present;
+}
+
 void DestroyWorld() {
+    DropOther();
     if (g_scene) g_scene->release();
     g_scene = nullptr;
     if (g_material) g_material->release();
@@ -192,6 +283,92 @@ void DestroyWorld() {
     g_dispatcher = nullptr;
     g_gpu = false;
     // physics and foundation stay for the next level
+}
+
+namespace {
+
+// The DXGI adapter of the CUDA device (by LUID), or the one with the most dedicated memory; kept for the process's
+// lifetime. The system's dxgi.dll by its path: the one in the game's folder is the ASI loader.
+IDXGIAdapter3* Adapter() {
+    static IDXGIAdapter3* adapter = nullptr;
+    static bool tried = false;
+    if (tried) return adapter;
+    tried = true;
+    LUID cudaLuid{};
+    bool haveLuid = false;
+    if (g_cuda)
+        if (HMODULE nv = GetModuleHandleW(L"nvcuda.dll")) {
+            using LuidFn = int(__stdcall*)(char*, unsigned*, int);
+            unsigned mask = 0;
+            if (auto luid = reinterpret_cast<LuidFn>(GetProcAddress(nv, "cuDeviceGetLuid")))
+                haveLuid = luid(reinterpret_cast<char*>(&cudaLuid), &mask, int(g_cuda->getDevice())) == 0;
+        }
+    wchar_t path[MAX_PATH + 16];
+    UINT n = GetSystemDirectoryW(path, MAX_PATH);
+    if (!n || n >= MAX_PATH) return nullptr;
+    wcscpy_s(path + n, std::size(path) - n, L"\\dxgi.dll");
+    HMODULE dxgi = LoadLibraryW(path);
+    using FactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+    auto create = dxgi ? reinterpret_cast<FactoryFn>(GetProcAddress(dxgi, "CreateDXGIFactory1")) : nullptr;
+    IDXGIFactory1* factory = nullptr;
+    if (!create || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) return nullptr;
+    IDXGIAdapter1* a = nullptr;
+    SIZE_T most = 0;
+    for (UINT i = 0; factory->EnumAdapters1(i, &a) == S_OK; ++i) {
+        DXGI_ADAPTER_DESC1 d{};
+        IDXGIAdapter3* a3 = nullptr;
+        if (SUCCEEDED(a->GetDesc1(&d)) && !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+            SUCCEEDED(a->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&a3)))) {
+            const bool cudas = haveLuid && std::memcmp(&d.AdapterLuid, &cudaLuid, sizeof(LUID)) == 0;
+            if (cudas || (d.DedicatedVideoMemory > most && most != SIZE_MAX)) {
+                if (adapter) adapter->Release();
+                adapter = a3;
+                most = cudas ? SIZE_MAX : d.DedicatedVideoMemory;
+            } else {
+                a3->Release();
+            }
+        }
+        a->Release();
+    }
+    factory->Release();
+    return adapter;
+}
+
+}  // namespace
+
+uint64_t g_pretendBudget = 0;
+void PretendVideoBudget(uint64_t bytes) { g_pretendBudget = bytes; }
+
+bool VideoMemory(uint64_t& used, uint64_t& budget) {
+    IDXGIAdapter3* a = Adapter();
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    if (!a || FAILED(a->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) return false;
+    used = info.CurrentUsage;
+    budget = g_pretendBudget ? g_pretendBudget : info.Budget;
+    return true;
+}
+
+std::string VideoCard() {
+    IDXGIAdapter3* a = Adapter();
+    DXGI_ADAPTER_DESC1 d{};
+    if (!a || FAILED(a->GetDesc1(&d))) return "unknown";
+    char name[256] = {}, out[320];
+    WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, name, int(sizeof(name)) - 1, nullptr, nullptr);
+    std::snprintf(out, sizeof(out), "%s, %.0f MB", name, double(d.DedicatedVideoMemory) / 1048576.0);
+    return out;
+}
+
+int VideoCardGb() {
+    IDXGIAdapter3* a = Adapter();
+    DXGI_ADAPTER_DESC1 d{};
+    if (!a || FAILED(a->GetDesc1(&d))) return 0;
+    return int((d.DedicatedVideoMemory + (SIZE_T(1) << 29)) >> 30);  // 24,138 MB on an RTX 4090
+}
+
+void ReleaseCuda() {
+    if (!g_cuda || (g_scene && g_gpu) || (g_other && g_otherGpu)) return;
+    g_cuda->release();
+    g_cuda = nullptr;
 }
 
 PxPhysics* Physics() { return g_physics; }
@@ -206,7 +383,10 @@ void AbandonWorld() {
     g_scene = nullptr;
     g_material = nullptr;
     g_dispatcher = nullptr;
-    if (g_gpu) g_cuda = nullptr;  // (Cuda() does not try again)
+    if (g_gpu) {
+        g_cuda = nullptr;
+        g_cudaFailed.store(true);
+    }
     g_gpu = false;
     g_failed.store(false);
 }

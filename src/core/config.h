@@ -223,6 +223,17 @@ struct Config {
     // GPU rigid bodies (CUDA; an NVIDIA GPU and PhysXGpu_64.dll next to the plugin, else the CPU). The buffer sizes
     // are PhysX's GPU pre-allocations; plugin.log names the one to raise when a step needs more.
     bool pxGpu = true;
+    // With Gpu=1, on a graphics card with less video memory than this (GB, as sold): a level starts with PhysX on the
+    // CPU, and moves to the GPU while GpuFrom pieces are awake and the CPU's steps take longer than a tick (shadow.cpp,
+    // "PhysX on the CPU or the GPU"). A step on the GPU costs about the same however little moves (7-10 ms on an RTX
+    // 4090, 20-60 on a busy laptop card), a card at its limit loses frames to it, and its buffers take video memory;
+    // under ~3,000 pieces the CPU is faster. Loose debris stands still for 0.3-1.5 s at every move. Cards with more memory
+    // (and all with 0) run PhysX on the GPU from the level's start, as the development defaults do: benchmarks made
+    // before 2026-12-12 ran that way.
+    int pxCpuFirstBelowGb = 16;
+    int pxGpuFrom = 3000;
+    int pxDebugMoveEvery = 0;  // diagnostics: N > 0 moves PhysX between the CPU and the GPU every N ticks
+    int pxDebugVideoBudgetMb = 0;  // diagnostics: pretend the card has this much for the game (0: what Windows says)
     bool pxGpuBroadphase = true;       // the broadphase on the GPU too
     int pxGpuContacts = 1 << 20, pxGpuPatches = 1 << 19;  // (Acacia piles need ~260k patches)
     int pxGpuPairs = 1 << 20, pxGpuAggregatePairs = 1 << 20;

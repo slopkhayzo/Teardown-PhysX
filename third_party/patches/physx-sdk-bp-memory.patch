@@ -1,0 +1,107 @@
+diff --git a/physx/source/gpubroadphase/include/PxgBroadPhaseDesc.h b/physx/source/gpubroadphase/include/PxgBroadPhaseDesc.h
+index af9e5fe..9db0c73 100644
+--- a/physx/source/gpubroadphase/include/PxgBroadPhaseDesc.h
++++ b/physx/source/gpubroadphase/include/PxgBroadPhaseDesc.h
+@@ -30,6 +30,14 @@ namespace physx
+ 
+ 	typedef PxU64	regionOverlapType;
+ 
++	// TeardownPhysX: the pairs of boxes added in a step are looked for region by region, space cut in this many parts per
++	// axis. Every region has a table of all the scene's box ends (and worst-case lists for boxes that span all of them),
++	// so 4 per axis (PhysX's value, 64 regions) took 3 KB of video memory per box, 1.5-3 GB for a level of 500,000
++	// static boxes, used only in steps that add boxes. With 2 per axis (8 regions) it is 384 bytes; a new box is checked
++	// against about four times as many others, which only shows when very many are added at once.
++	#define PXG_BP_REGIONS_PER_AXIS	2
++	#define PXG_BP_NB_REGIONS		(PXG_BP_REGIONS_PER_AXIS * PXG_BP_REGIONS_PER_AXIS * PXG_BP_REGIONS_PER_AXIS)
++
+ 	struct PxgBroadPhaseDesc
+ 	{
+ 		PxU32*					updateData_createdHandles;				// PT: copy of updateData buffer in device memory
+diff --git a/physx/source/gpubroadphase/src/CUDA/broadphase.cu b/physx/source/gpubroadphase/src/CUDA/broadphase.cu
+index 34619d0..7852dc5 100644
+--- a/physx/source/gpubroadphase/src/CUDA/broadphase.cu
++++ b/physx/source/gpubroadphase/src/CUDA/broadphase.cu
+@@ -19,8 +19,8 @@
+ #define	AXIS_X					0
+ #define	AXIS_Y					1
+ #define	AXIS_Z					2
+-#define	REGION_SIZE_PER_AXIS	4
+-#define	TOTAL_REGION_SIZE		64
++#define	REGION_SIZE_PER_AXIS	PXG_BP_REGIONS_PER_AXIS	// TeardownPhysX: was 4 (PxgBroadPhaseDesc.h)
++#define	TOTAL_REGION_SIZE		PXG_BP_NB_REGIONS			// was 64
+ #define	WARP_PERBLOCK_SIZE_16	16
+ 
+ using namespace physx;
+diff --git a/physx/source/gpubroadphase/src/PxgCudaBroadPhaseSap.cpp b/physx/source/gpubroadphase/src/PxgCudaBroadPhaseSap.cpp
+index 9b1790e..a646bcd 100644
+--- a/physx/source/gpubroadphase/src/PxgCudaBroadPhaseSap.cpp
++++ b/physx/source/gpubroadphase/src/PxgCudaBroadPhaseSap.cpp
+@@ -307,16 +307,16 @@ void PxgCudaBroadPhaseSap::gpuDMAUp(const Bp::BroadPhaseUpdateData& updateData,
+ 	}
+ 
+ 	//each thread read 4 elements so we need to allocate enough memory for it
+-	const PxU32 totalNbProjectionRegions = (nbProjections * 64 + 3)&(~3);
++	const PxU32 totalNbProjectionRegions = (nbProjections * PXG_BP_NB_REGIONS + 3)&(~3);	// TeardownPhysX: was 64
+ 
+ 	mActiveRegionTotalBuf.allocate(totalNbProjectionRegions * sizeof(int), PX_FL);
+ 	mStartRegionsTotalBuf.allocate(totalNbProjectionRegions * sizeof(int), PX_FL);
+ 	mOrderedActiveRegionHandlesTotalBuf.allocate(totalNbProjectionRegions * sizeof(int), PX_FL);
+ 	mOrderedStartRegionHandlesTotalBuf.allocate(totalNbProjectionRegions * sizeof(int), PX_FL);
+ 
+-	mOverlapChecksRegionBuf.allocate(64 * mNumOfBoxes * sizeof(regionOverlapType), PX_FL);
++	mOverlapChecksRegionBuf.allocate(PXG_BP_NB_REGIONS * mNumOfBoxes * sizeof(regionOverlapType), PX_FL);	// TeardownPhysX: was 64
+ 	mBlockOverlapChecksRegionBuf.allocate(PxgBPKernelGridDim::BP_OUTPUT_OVERLAPCHECKS_HISTOGRAM * sizeof(regionOverlapType), PX_FL);
+-	mOverlapChecksHandleRegionBuf.allocate(64 * mNumOfBoxes * sizeof(PxgHandleRegion), PX_FL);
++	mOverlapChecksHandleRegionBuf.allocate(PXG_BP_NB_REGIONS * mNumOfBoxes * sizeof(PxgHandleRegion), PX_FL);	// was 64
+ 	mRegionRangeBuf.allocate(mUpdateData_BoxesCapacity * sizeof(PxgIntegerRegion), PX_FL);
+ 	mStartRegionAccumBuf.allocate(nbProjections * sizeof(int), PX_FL);
+ 	mBlockStartRegionAccumBuf.allocate(PxgBPKernelGridDim::BP_OUTPUT_START_REGION_HISTOGRAM * sizeof(int), PX_FL);
+@@ -823,7 +823,7 @@ void PxgCudaBroadPhaseSap::computeRegionHistogramKernel()
+ 	if(mUpdateData_CreatedHandleSize)
+ 	{
+ 		const PxU32 nbProjections = (mNumOfBoxes + mUpdateData_RemovedHandleSize) * 2; 
+-		const PxU32 totalNbProjectionRegions = (nbProjections*64 + 3)&(~3);
++		const PxU32 totalNbProjectionRegions = (nbProjections*PXG_BP_NB_REGIONS + 3)&(~3);	// TeardownPhysX: was 64
+ 
+ 		//zero regions
+ 		mCudaContext->memsetD32Async(mActiveRegionTotalBuf.getDevicePtr(), 0, totalNbProjectionRegions, mStream);
+diff --git a/physx/source/gpucommon/src/PxgCudaBuffer.cpp b/physx/source/gpucommon/src/PxgCudaBuffer.cpp
+index ebdc79a..31d6c9f 100644
+--- a/physx/source/gpucommon/src/PxgCudaBuffer.cpp
++++ b/physx/source/gpucommon/src/PxgCudaBuffer.cpp
+@@ -18,6 +18,15 @@
+ 
+ using namespace physx;
+ 
++// TeardownPhysX: the size an outgrown buffer gets. Small ones double, as before; from 8 MB on they grow by a quarter (or
++// to what is asked): a level's static boxes keep growing by a few hundred, and doubling left half of the video memory
++// the broadphase held unused.
++static PX_FORCE_INLINE PxU64 grownSize(PxU64 current, PxU64 wanted)
++{
++	const PxU64 grown = current < (PxU64(8) << 20) ? current * 2 : current + current / 4;
++	return PxMax(wanted, grown);
++}
++
+ PxgCudaBuffer::PxgCudaBuffer(PxgHeapMemoryAllocator& deviceAlloc, PxI32 statGroup)
+ : mPtr(0), mDeviceAlloc(deviceAlloc), mSize(0), mStatGroup(statGroup)
+ {
+@@ -46,8 +55,7 @@ void PxgCudaBuffer::allocate(const PxU64 size, const char* filename, PxI32 line)
+ #endif
+ 		}
+ 
+-		//Allocate either double current size or the requested size, depending on which is larger
+-		mSize = PxMax(size, mSize * 2);
++		mSize = grownSize(mSize, size);
+ 
+ #if MEMCHECK_SUPPORT
+ 		{
+@@ -77,8 +85,7 @@ void PxgCudaBuffer::allocateCopyOldDataAsync(const PxU64 size, PxCudaContext* cu
+ {
+ 	PxU64 oldSize = mSize;
+ 
+-	//Allocate either double current size or the requested size, depending on which is larger
+-	mSize = (oldSize < size) ? PxMax(size, mSize * 2) : mSize;
++	mSize = (oldSize < size) ? grownSize(mSize, size) : mSize;
+ 
+ 	if (oldSize < size)
+ 	{
